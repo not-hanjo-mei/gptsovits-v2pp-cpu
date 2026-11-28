@@ -1,5 +1,7 @@
 // deess2air output stage (DEESS.md v2, user-approved by listening):
-// split-band dynamic de-esser (slope 2.0, cap 10 dB) followed by a static
+// split-band dynamic de-esser (slope 1.0, cap 5 dB; halved from the
+// original 2.0/10 dB after listening showed the ratio detector ducking
+// weak fricatives like TH by up to ~9 dB) followed by a static
 // air shelf (+3 dB plateau at 16 kHz). Faithful port of work/deess.py +
 // work/deess2.py: zero-phase FFT magnitude split (order-6 Butterworth HP
 // magnitude at 5 kHz, lo = x - hi complement), power envelopes via truncated
@@ -149,7 +151,7 @@ inline void deess2air(const float* in, size_t n, int sr, float* out) {
     // ---- detector ----
     auto e_h = exp_env_pow(hi.data(), n, 3.0, sr);
     auto e_b = exp_env_pow(x.data(), n, 3.0, sr);
-    const double thr = -5.0, slope = 2.0, cap = 10.0;
+    const double thr = -5.0, slope = 1.0, cap = 5.0;
     std::vector<double> gr_t(n);
     for (size_t i = 0; i < n; i++) {
         double R = 10.0 * std::log10((e_h[i] + 1e-18) / (e_b[i] + 1e-18));
