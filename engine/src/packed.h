@@ -1,5 +1,5 @@
 // Packed-resident decoder weights + fused dequant GEMV/GEMM (Stage 3).
-// The ORT-free core (thread pool, gemm kernels, BlobStore) lives in
+// The native core (thread pool, gemm kernels, BlobStore) lives in
 // packed_core.h; this header adds the ORT custom-op glue,
 // WeightPool and NamedSession on top of it.
 #pragma once
@@ -122,7 +122,7 @@ inline const OrtCustomOp& packed_op() {
 // Register the domain on session options; keep the returned domain alive via
 // the caller's Ort::CustomOpDomain object.
 inline Ort::CustomOpDomain make_domain() {
-    Ort::CustomOpDomain domain("potato");
+    Ort::CustomOpDomain domain("v2pp");
     domain.Add(&packed_op());
     return domain;
 }

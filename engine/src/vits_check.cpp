@@ -6,7 +6,7 @@
 // noiseless probe graphs built by make_packed_vits.py --probes:
 //   * baked E graph  (weights restored to fp32 at load; the shipping
 //     behaviour before this step)
-//   * packed graph   (potato::PackedConv / PackedConvTranspose /
+//   * packed graph   (v2pp::PackedConv / PackedConvTranspose /
 //     PackedGather over the E pack bytes)
 // and compares EVERY rewritten node's output between them (max abs err +
 // correlation per tensor), plus the final audio of both against the fp32
@@ -116,7 +116,7 @@ int main(int argc, char** argv) {
     }
     if (ort_threads < 0) ort_threads = threads;
     // The packed session defaults to ONE ORT intra-op thread: its heavy
-    // ops are the potato kernels, which run on the kernel pool; ORT's own
+    // ops are the packed kernels, which run on the kernel pool; ORT's own
     // spinning intra-op threads otherwise oversubscribe the cores and
     // roughly double the packed run time (measured S10).
     cpu::log_features("vits_check");

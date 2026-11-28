@@ -1,4 +1,4 @@
-// plan_probe: compile-only probe for a graph on the free engine.
+// plan_probe: compile-only probe for a graph on the native engine.
 // Prints the graph's inputs/outputs and the compiled step count,
 // or the compile error. Used to survey op coverage for graphs the
 // engine has not run yet (runtime reference extraction models).
@@ -9,7 +9,7 @@
 #include <iostream>
 
 #include "cpu.h"
-#include "free_engine.h"
+#include "native_engine.h"
 #include "onnx_model.h"
 
 int main(int argc, char** argv) {
@@ -25,7 +25,7 @@ int main(int argc, char** argv) {
             std::printf("; outputs:");
             for (auto& out : g.outputs) std::printf(" %s", out.name.c_str());
             std::printf("\n");
-            auto plan = freeeng::Plan::compile(g, "probe");
+            auto plan = nativeeng::Plan::compile(g, "probe");
             std::printf("  COMPILE OK: %zu steps\n", plan->step_count());
         } catch (const std::exception& e) {
             std::printf("  COMPILE FAIL: %s\n", e.what());

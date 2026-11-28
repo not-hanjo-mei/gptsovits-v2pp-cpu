@@ -1,8 +1,8 @@
-// ORT-free declarations for the vits packed kernels (vits_kernels.cpp):
+// Native declarations for the vits packed kernels (vits_kernels.cpp):
 // dequantization, kernel stats, tier dispatch, and the conv /
 // conv-transpose / gather entry points. Split out of vits_packed.h in
-// ORT-free phase 2 (same treatment packed.h got in phase 1) so the
-// free engine and its validation tools link the kernels without the
+// native phase 2 (same treatment packed.h got in phase 1) so the
+// native engine and its validation tools link the kernels without the
 // ORT glue header. vits_packed.h includes this header and adds the
 // OrtCustomOp plumbing; the math contract is unchanged (see the
 // vits_packed.h header comment).
@@ -95,7 +95,7 @@ void conv_transpose1d_fast(const float* X, int64_t N, int64_t Ci, int64_t L,
 // Interior 4-channel chunks with even Ci route to the hand-written
 // assembly core (conv16_asm.S) when built in; it interleaves input
 // channel pairs, so its summation order differs at the 1e-5 level.
-// POTATO_NO_ASM=1 restores the intrinsics tile everywhere.
+// V2PP_NO_ASM=1 restores the intrinsics tile everywhere.
 __attribute__((target("avx2,fma"))) void conv_tile_avx2(
     const float* Xn, int64_t L, const float* wbuf, int64_t C, int64_t Ci, int64_t K,
     int64_t pad_l, int64_t dil, const float* bias, float* Yn, int64_t Lout, int64_t lt0,
@@ -107,7 +107,7 @@ __attribute__((target("avx2,fma"))) void conv_tile_avx2(
 // datapath is full-width (Zen 5 class: measured 176 vs 88 GMAC/s
 // single-thread FMA peak on the EPYC verification box, 2026-11-26;
 // on double-pumped silicon it merely ties AVX2). Dispatch:
-// conv_tile_has_avx512() ( POTATO_NO_AVX512=1 forces it off).
+// conv_tile_has_avx512() ( V2PP_NO_AVX512=1 forces it off).
 __attribute__((target("avx512f"))) void conv_tile_avx512(
     const float* Xn, int64_t L, const float* wbuf, int64_t C, int64_t Ci, int64_t K,
     int64_t pad_l, int64_t dil, const float* bias, float* Yn, int64_t Lout, int64_t lt0,
@@ -117,7 +117,7 @@ bool conv_tile_has_avx512();
 
 // Bench/diagnostics hook: force the conv tile choice (-1 = auto,
 // 0 = generic, 1 = NEON; the NEON choice still requires the runtime
-// NEON feature and the window precondition). Env POTATO_VITS_TILE=
+// NEON feature and the window precondition). Env V2PP_VITS_TILE=
 // generic|neon is the process-level equivalent. Production code
 // never calls this; it exists so one binary can A/B both tiles.
 void vits_tile_override(int v);

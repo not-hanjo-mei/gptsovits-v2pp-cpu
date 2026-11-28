@@ -1,4 +1,4 @@
-// Minimal ONNX protobuf reader for the ORT-free engine (free_engine).
+// Minimal ONNX protobuf reader for the native engine (native_engine).
 //
 // Covers the ModelProto subset our graphs use: nodes with
 // string/int/float/tensor/list attributes, initializers (raw_data or typed
@@ -6,7 +6,7 @@
 // dims. External data (TensorProto data_location=EXTERNAL, the layout the
 // standard fp32 exports use) is resolved by load_model relative to the
 // model file's directory. This is a data reader only -- it makes no
-// execution decisions; the plan compiler in free_engine.cpp consumes it.
+// execution decisions; the plan compiler in native_engine.cpp consumes it.
 #pragma once
 #include <cstdint>
 #include <cstring>

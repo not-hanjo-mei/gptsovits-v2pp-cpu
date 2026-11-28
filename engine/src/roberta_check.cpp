@@ -1,5 +1,5 @@
 // roberta_check: run the RoBERTa graph (GenieData/RoBERTa) on the
-// free engine with Genie-frontend inputs for the neutral1 prompt
+// native engine with Genie-frontend inputs for the neutral1 prompt
 // and compare phone_features against the ORT run and the shipped
 // refpack's ref_bert.
 //
@@ -21,7 +21,7 @@
 #include <vector>
 
 #include "cpu.h"
-#include "free_engine.h"
+#include "native_engine.h"
 #include "onnx_model.h"
 
 static std::vector<uint8_t> read_file(const std::string& path) {
@@ -89,7 +89,7 @@ static std::vector<float> read_npy_f32(const std::string& path) {
     return out;
 }
 
-static std::vector<float> materialize(const freeeng::Tensor& t) {
+static std::vector<float> materialize(const nativeeng::Tensor& t) {
     std::vector<float> out((size_t)t.numel());
     const float* p = (const float*)t.data;
     if (t.strides.empty()) {
@@ -143,16 +143,16 @@ int main(int argc, char** argv) {
         std::string graph_path = dir + "/../../GenieData/RoBERTa/RoBERTa.onnx";
         onnxm::Graph g = onnxm::load_model(graph_path);
         auto t0 = std::chrono::steady_clock::now();
-        auto plan = freeeng::Plan::compile(g, "roberta");
+        auto plan = nativeeng::Plan::compile(g, "roberta");
         auto t1 = std::chrono::steady_clock::now();
         auto mk = [](const NpyI64& a) {
-            freeeng::Tensor t;
+            nativeeng::Tensor t;
             t.dtype = 7;
             t.data = (const uint8_t*)a.data.data();
             t.shape = a.shape;
             return t;
         };
-        std::map<std::string, freeeng::Tensor> ins;
+        std::map<std::string, nativeeng::Tensor> ins;
         ins.emplace("input_ids", mk(ids));
         ins.emplace("attention_mask", mk(mask));
         ins.emplace("repeats", mk(rep));
@@ -166,8 +166,8 @@ int main(int argc, char** argv) {
         size_t n = std::min(flat.size(), bert_ort.size());
         Stats so = compare(flat.data(), bert_ort.data(), n);
         Stats sr = compare(flat.data(), bert_rpk.data(), n);
-        std::printf("{\"free_vs_ort\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
-                    "\"free_vs_rpk\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
+        std::printf("{\"native_vs_ort\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
+                    "\"native_vs_rpk\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
                     "\"compile_ms\": %lld, \"run_ms\": %lld}\n",
                     so.corr, so.relrms, so.maxerr, sr.corr, sr.relrms, sr.maxerr,
                     (long long)std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count(),

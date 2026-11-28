@@ -4,7 +4,7 @@
 // from Stage 1. Reference conditioning (incl. prompt-encoder outputs) comes
 // from offline .rpk packs. A request may instead carry
 // "ref_wav" + "ref_text": the five tensors are then extracted
-// at runtime (refextract.h, free engine only) and cached by
+// at runtime (refextract.h, native engine only) and cached by
 // content hash for the life of the process. "ref_lang" picks
 // the prompt language ("zh" default, "en" for English: the
 // English G2P port and a zero ref_bert, as upstream). With
@@ -14,9 +14,6 @@
 // {"tag": "rt:<hash>"} like any offline pack.
 // Interface: resident process, stdin one JSON request per line, one wav file
 // per request into --outdir, one JSON result line on stdout per request.
-#ifndef POTATO_FREE_ONLY
-#include <onnxruntime_cxx_api.h>
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -30,20 +27,15 @@
 
 #include "cpu.h"
 #include "deess.h"
-#include "free_engine.h"
-#include "free_pool.h"
+#include "native_engine.h"
+#include "native_pool.h"
 #include "g2p.h"
 #include "json_min.h"
 #include "npz.h"
-#ifdef POTATO_FREE_ONLY
-// Free-only build: packed.h / vits_packed.h are the ORT custom-op glue
-// and are bypassed entirely; the free engine needs only the ORT-free
+// Native-only build: packed.h / vits_packed.h are the ORT custom-op glue
+// and are bypassed entirely; the native engine needs only the native
 // core (BlobStore, kernel pool) from packed_core.h.
 #include "packed_core.h"
-#else
-#include "packed.h"
-#include "vits_packed.h"
-#endif
 #include "patch.h"
 #include "refextract.h"
 #include "rpk.h"
@@ -75,106 +67,32 @@ static void write_file(const std::string& path, const uint8_t* data, size_t n) {
 }
 
 // ---------------- model loading ----------------
-#ifndef POTATO_FREE_ONLY
-struct SessionPack {
-    std::unique_ptr<Ort::Session> session;
-    std::vector<std::string> in_names, out_names;
-    std::vector<const char*> in_ptrs, out_ptrs;
-};
 
-static std::string load_and_patch(const std::string& template_path, const std::string& pack_path,
-                                  const Json& manifest_sec, const char* scheme,
-                                  std::string& report) {
-    auto modelb = read_file(template_path);
-    std::string model(modelb.begin(), modelb.end());
-    std::map<std::string, RestoredTensor> repl;
-    if (!pack_path.empty()) {
-        Npz npz;
-        npz.load(pack_path);
-        std::vector<std::pair<std::string, std::string>> name_scheme;
-        std::map<std::string, std::vector<int64_t>> shapes;
-        const Json* entries = manifest_sec.find("manifest");
-        if (!entries || entries->type != Json::Arr) throw std::runtime_error("manifest: no entries list");
-        for (auto& e : entries->arr) {
-            std::string name = e.find("name")->as_str();
-            std::string sch = e.find("scheme")->as_str();
-            std::vector<int64_t> shp;
-            for (auto& d : e.find("shape")->arr) shp.push_back((int64_t)d.as_num());
-            name_scheme.push_back({name, sch});
-            shapes[name] = shp;
-        }
-        repl = restore_pack(npz, name_scheme, shapes);
-    }
-    int replaced = 0;
-    size_t bytes = 0;
-    auto patched = pb::patch_model(model, repl, replaced, bytes);
-    std::ostringstream rs;
-    rs << template_path.substr(template_path.find_last_of('/') + 1) << ": template " << model.size()
-       << " B, pack " << (pack_path.empty() ? std::string("(none)") : pack_path.substr(pack_path.find_last_of('/') + 1))
-       << " scheme " << scheme << ", " << repl.size() << " pack entries, " << replaced
-       << " initializers replaced (" << bytes << " B fp32 injected)";
-    report = rs.str();
-    return patched;
-}
-
-static SessionPack make_session(Ort::Env& env, const std::string& model, int threads,
-                                bool no_arena = false, const std::string& opt_level = "all") {
-    Ort::SessionOptions opts;
-    opts.SetIntraOpNumThreads(threads);
-    if (no_arena) opts.DisableCpuMemArena();
-    opts.SetGraphOptimizationLevel(opt_level == "basic" ? GraphOptimizationLevel::ORT_ENABLE_BASIC
-                                                        : GraphOptimizationLevel::ORT_ENABLE_ALL);
-    SessionPack sp;
-    sp.session = std::make_unique<Ort::Session>(env, model.data(), model.size(), opts);
-    Ort::AllocatorWithDefaultOptions alloc;
-    for (size_t i = 0; i < sp.session->GetInputCount(); i++) sp.in_names.push_back(sp.session->GetInputNameAllocated(i, alloc).get());
-    for (size_t i = 0; i < sp.session->GetOutputCount(); i++) sp.out_names.push_back(sp.session->GetOutputNameAllocated(i, alloc).get());
-    for (auto& n : sp.in_names) sp.in_ptrs.push_back(n.c_str());
-    for (auto& n : sp.out_names) sp.out_ptrs.push_back(n.c_str());
-    return sp;
-}
-
-static Ort::Value f32_tensor(Ort::AllocatorWithDefaultOptions& alloc, const float* data, std::vector<int64_t> shape) {
-    size_t n = 1;
-    for (auto d : shape) n *= (size_t)d;
-    auto v = Ort::Value::CreateTensor<float>(alloc, shape.data(), shape.size());
-    memcpy(v.GetTensorMutableData<float>(), data, n * 4);
-    return v;
-}
-static Ort::Value i64_tensor(Ort::AllocatorWithDefaultOptions& alloc, const int64_t* data, std::vector<int64_t> shape) {
-    size_t n = 1;
-    for (auto d : shape) n *= (size_t)d;
-    auto v = Ort::Value::CreateTensor<int64_t>(alloc, shape.data(), shape.size());
-    memcpy(v.GetTensorMutableData<int64_t>(), data, n * 8);
-    return v;
-}
-#endif  // !POTATO_FREE_ONLY
-
-// ---------------- ORT-free engine state (--engine free) ----------------
-// The free engine runs the same packed-residency configuration as the
-// ORT --packed path (W4 GPT pools + E vits pool over one BlobStore),
-// with plans compiled from the same graph files. --vits-baked in free
-// mode runs the baked fp32 vits graph on the free engine instead: the
+// ---------------- native engine state ----------------
+// The native engine runs a packed-residency configuration
+// (W4 GPT pools + E vits pool over one BlobStore), with plans
+// compiled from the packed graph files. --vits-baked runs the
+// baked fp32 vits graph on the native engine instead: the
 // template's initializers are replaced in place by the E pack's
-// restored fp32 tensors (the same values load_and_patch injects for
-// ORT), so the plan sees exactly the ORT baked model's weights.
-struct FreeHost {
+// restored fp32 tensors, so the plan sees exactly the baked
+// model's weights.
+struct NativeHost {
     std::shared_ptr<packed::BlobStore> store;
-    std::unique_ptr<FreePool> pool_f, pool_s, pool_v;
-    std::shared_ptr<freeeng::Plan> enc, first, stage_a, stage_b, vits;
+    std::unique_ptr<NativePool> pool_f, pool_s, pool_v;
+    std::shared_ptr<nativeeng::Plan> enc, first, stage_a, stage_b, vits;
     // Streaming (packed path only): split vits plans, compiled
     // lazily on the first stream request. vits_split marks that the
     // split graphs belong to this host's vits path.
-    std::shared_ptr<freeeng::Plan> vits_front, vits_dec;
+    std::shared_ptr<nativeeng::Plan> vits_front, vits_dec;
     bool vits_baked = false;
     bool vits_split = false;
 };
 
-static std::shared_ptr<freeeng::Plan> compile_plan_file(const std::string& path, const char* label) {
+static std::shared_ptr<nativeeng::Plan> compile_plan_file(const std::string& path, const char* label) {
     auto t0 = Clock::now();
     onnxm::Graph g = onnxm::load_model(path);
-    auto p = freeeng::Plan::compile(g, label);
-    std::cerr << "[load] free plan " << label << " compiled in " << (int)ms_since(t0)
+    auto p = nativeeng::Plan::compile(g, label);
+    std::cerr << "[load] native plan " << label << " compiled in " << (int)ms_since(t0)
               << " ms, " << p->step_count() << " steps; rss " << rss_kb() / 1024 << " MB\n";
     return p;
 }
@@ -210,14 +128,14 @@ static void patch_graph_inplace(onnxm::Graph& g, const std::string& root, const 
                                  std::to_string(repl.size()) + " pack entries");
 }
 
-static freeeng::Tensor ft_from_rpk(const RpkTensor& t) {
-    freeeng::Tensor ft;
+static nativeeng::Tensor ft_from_rpk(const RpkTensor& t) {
+    nativeeng::Tensor ft;
     ft.dtype = t.dtype == 1 ? 7 : 1;
     ft.data = t.data.data();
     ft.shape = t.shape;
     return ft;
 }
-static std::vector<float> ft_to_vec(const freeeng::Tensor& t) {
+static std::vector<float> ft_to_vec(const nativeeng::Tensor& t) {
     std::vector<float> v;
     v.reserve((size_t)t.numel());
     const float* p = (const float*)t.data;
@@ -390,44 +308,30 @@ int main(int argc, char** argv) {
     std::string root;  // --root is required (no baked-in default)
     std::string outdir, emit_dir;
     int gpt_bits = 4, threads = 4;
-    // --ort-threads: ORT intra-op threads for the PACKED sessions only
-    // (baked sessions always use --threads). The packed graphs' heavy ops
-    // run on the kernel pool (--threads); ORT's own spinning intra-op
-    // threads oversubscribe the cores and roughly double packed vits
-    // time (measured S10), so the packed default is 1. Numerics are
-    // unaffected (thread count changes no result for these ops).
-    int ort_threads = 1;
-    // Stage 3: --packed runs the two GPT decoder sessions from packed graphs
-    // (weights stay packed in per-graph pools, fused-dequant kernels; W4 only).
-    // --no-arena / --opt-level exist to attribute RSS in the stage-3 ledger;
-    // defaults reproduce the stage-2 session configuration exactly.
-    bool use_packed = false, no_arena = false, vits_baked = false;
-    bool fp32_graphs = false;  // --fp32-graphs: standard-precision load path (free engine)
+    // Packed residency is the native engine's only GPT load path
+    // (weights stay packed in per-graph pools, fused-dequant
+    // kernels; W4 only). --fp32-graphs selects the
+    // standard-precision load path instead.
+    bool vits_baked = false;
+    bool fp32_graphs = false;  // --fp32-graphs: standard-precision load path (native engine)
     bool fp16_weights = false;  // --fp16-weights: fp16 weight storage for the GPT plans (fp32 path only)
-    std::string opt_level = "all";
-    // --engine free: the ORT-free engine (ORT-FREE.md phase 2). GPT runs
-    // packed residency (W4) and vits packed residency by default, or the
-    // baked fp32 vits graph with --vits-baked -- all on free_engine
-    // plans. The ORT path stays the default and is unchanged.
-    std::string engine = "ort";
+    // The native engine is the only engine. GPT runs packed
+    // residency (W4) and vits packed residency by default, or the
+    // baked fp32 vits graph with --vits-baked -- all on
+    // native_engine plans.
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() { return std::string(argv[++i]); };
         if (a == "--root") root = next();
-        else if (a == "--engine") engine = next();
         else if (a == "--outdir") outdir = next();
         else if (a == "--gpt-bits") gpt_bits = std::stoi(next());
         else if (a == "--threads") threads = std::stoi(next());
-        else if (a == "--packed") use_packed = true;
-        else if (a == "--ort-threads") ort_threads = std::stoi(next());
-        // --vits-baked: with --packed, keep vits on the baked path (stage-3
-        // behaviour) while GPT stays packed. Attribution/debugging only;
-        // the default with --packed is vits packed residency (S10).
+        // --vits-baked: keep vits on the baked fp32 graph while GPT
+        // stays packed. Attribution/debugging only; the default is
+        // vits packed residency.
         else if (a == "--vits-baked") vits_baked = true;
         else if (a == "--fp32-graphs") fp32_graphs = true;
         else if (a == "--fp16-weights") fp16_weights = true;
-        else if (a == "--no-arena") no_arena = true;
-        else if (a == "--opt-level") opt_level = next();
         else if (a == "--emit-models") emit_dir = next();
         else if (a == "--g2p-stdin") { /* handled below */ }
         else if (a == "--deess-file") { i += 2; /* handled below */ }
@@ -481,18 +385,9 @@ int main(int argc, char** argv) {
     }
     if (outdir.empty() && emit_dir.empty()) { std::cerr << "--outdir required\n"; return 2; }
     if (gpt_bits != 4 && gpt_bits != 8) { std::cerr << "--gpt-bits must be 4 or 8\n"; return 2; }
-    if (use_packed && gpt_bits != 4) { std::cerr << "--packed supports --gpt-bits 4 only (packed graphs are W4; W8 stays on the baked path)\n"; return 2; }
-    if (opt_level != "all" && opt_level != "basic") { std::cerr << "--opt-level must be all or basic\n"; return 2; }
-    if (engine != "ort" && engine != "free") { std::cerr << "--engine must be ort|free\n"; return 2; }
-    bool engine_free = engine == "free";
-#ifdef POTATO_FREE_ONLY
-    if (!engine_free) { std::cerr << "this is a free-only build: --engine ort is not compiled in\n"; return 2; }
-#endif
-    if (fp32_graphs && !engine_free) { std::cerr << "--fp32-graphs requires --engine free\n"; return 2; }
     if (fp16_weights && !fp32_graphs) { std::cerr << "--fp16-weights requires --fp32-graphs\n"; return 2; }
-    if (engine_free && !fp32_graphs && gpt_bits != 4) { std::cerr << "--engine free supports --gpt-bits 4 only (packed graphs are W4)\n"; return 2; }
-    if (engine_free && !emit_dir.empty()) { std::cerr << "--emit-models is ORT-path only\n"; return 2; }
-    std::string scheme = gpt_bits == 4 ? "w4" : "w8";
+    if (!fp32_graphs && gpt_bits != 4) { std::cerr << "--gpt-bits 4 only without --fp32-graphs (packed graphs are W4)\n"; return 2; }
+    if (!emit_dir.empty()) { std::cerr << "--emit-models is no longer supported\n"; return 2; }
 
     try {
         auto t_boot = Clock::now();
@@ -503,35 +398,13 @@ int main(int argc, char** argv) {
         }
         // vits always loads the variant-E hybrid pack (enc_p + quantizer codebook
         // in W8, the rest W4; see VITS-W4.md). GPT packs follow --gpt-bits.
-        struct GSpec { const char* tpl; const char* sec; const char* packfmt; const char* schemekey; const Json* manifest; };
-        std::vector<GSpec> specs = {
-            {"t2s_encoder_fp32.onnx", "gpt_encoder", "gpt_encoder_w%d.npz", nullptr, &man},
-            {"t2s_first_stage_decoder_fp32.onnx", "gpt_first", "gpt_first_w%d.npz", nullptr, &man},
-            {"t2s_stage_decoder_fp32.onnx", "gpt_stage", "gpt_stage_w%d.npz", nullptr, &man},
-            {"vits_wnfold.onnx", "sovits_vits", "sovits_vits_w4hybrid.npz", "w4hybrid", &man_hybrid},
-        };
-#ifndef POTATO_FREE_ONLY
-        Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "potato-tts-host");
-        std::vector<SessionPack> sessions;
-#endif
-        // Packed GPT state (stage 3): one descriptor pool per graph, all
-        // backed by ONE content-addressed BlobStore (see packed.h), plus
-        // name-bound sessions for specs 1/2.
-#ifndef POTATO_FREE_ONLY
-        auto blob_store = std::make_shared<packed::BlobStore>();
-        packed::WeightPool pool_f(blob_store), pool_s(blob_store), pool_v(blob_store);
-        packed::NamedSession gpt_first_p, gpt_stage_p, vits_p;
-        bool vits_packed = false;
-        Ort::CustomOpDomain domain(nullptr);
-        bool pool_ready = false;
-#endif
+        // Packed GPT state: one descriptor pool per graph, all
+        // backed by ONE content-addressed BlobStore (packed_core.h).
         cpu::log_features("host");
-        std::cerr << "[load] gpt_bits=" << gpt_bits << " threads=" << threads
-                  << " packed=" << (use_packed ? 1 : 0) << " arena=" << (no_arena ? "off" : "on")
-                  << " opt=" << opt_level << " engine=" << engine << "\n";
-        // ---- free-engine load (--engine free) ----
-        FreeHost fh;
-        if (engine_free) {
+        std::cerr << "[load] gpt_bits=" << gpt_bits << " threads=" << threads << "\n";
+        // ---- native engine load ----
+        NativeHost fh;
+        {
             packed::set_kernel_threads(threads);
             if (fp32_graphs) {
                 // Standard-precision path: compile the raw fp32 graphs
@@ -541,8 +414,8 @@ int main(int argc, char** argv) {
                 auto compile = [&](const std::string& path, const std::string& label, bool f16 = false) {
                     auto t0 = Clock::now();
                     onnxm::Graph g = onnxm::load_model(path);
-                    auto p = freeeng::Plan::compile(g, label, f16 && fp16_weights);
-                    std::cerr << "[load] free plan " << label << " compiled in " << (int)ms_since(t0)
+                    auto p = nativeeng::Plan::compile(g, label, f16 && fp16_weights);
+                    std::cerr << "[load] native plan " << label << " compiled in " << (int)ms_since(t0)
                               << " ms, " << p->step_count() << " steps; rss " << rss_kb() / 1024 << " MB\n";
                     return p;
                 };
@@ -553,9 +426,9 @@ int main(int argc, char** argv) {
                 fh.vits = compile(root + "/graphs-fp32/vits_fp32.onnx", "vits");
             } else {
                 fh.store = std::make_shared<packed::BlobStore>();
-                fh.pool_f = std::make_unique<FreePool>(fh.store);
-                fh.pool_s = std::make_unique<FreePool>(fh.store);
-                fh.pool_v = std::make_unique<FreePool>(fh.store);
+                fh.pool_f = std::make_unique<NativePool>(fh.store);
+                fh.pool_s = std::make_unique<NativePool>(fh.store);
+                fh.pool_v = std::make_unique<NativePool>(fh.store);
                 std::map<std::string, bool> filter;
                 for (auto f : {"t2s_first_stage_decoder_fp32.onnx", "t2s_stage_decoder_fp32.onnx"}) {
                     Json side = JsonParser(read_text(root + "/host/packed_graphs/" + f + ".json")).parse();
@@ -570,15 +443,15 @@ int main(int argc, char** argv) {
                     for (auto& pi : side.find("packed_inputs")->arr) fh.pool_v->filter[pi.find("tensor")->as_str()] = true;
                 }
                 fh.pool_v->load(root, man_hybrid, "w4hybrid", "sovits_vits");
-                std::cerr << "[pool] free: first entries " << fh.pool_f->entries << "; stage entries "
+                std::cerr << "[pool] native: first entries " << fh.pool_f->entries << "; stage entries "
                           << fh.pool_s->entries << "; vits entries " << fh.pool_v->entries
                           << "; store unique " << fh.store->unique_bytes() << " B; rss " << rss_kb() / 1024
                           << " MB\n";
                 auto compile = [&](const std::string& path, const std::string& label) {
                     auto t0 = Clock::now();
                     onnxm::Graph g = onnxm::load_model(path);
-                    auto p = freeeng::Plan::compile(g, label);
-                    std::cerr << "[load] free plan " << label << " compiled in " << (int)ms_since(t0)
+                    auto p = nativeeng::Plan::compile(g, label);
+                    std::cerr << "[load] native plan " << label << " compiled in " << (int)ms_since(t0)
                               << " ms, " << p->step_count() << " steps; rss " << rss_kb() / 1024 << " MB\n";
                     return p;
                 };
@@ -595,8 +468,8 @@ int main(int argc, char** argv) {
                     onnxm::Graph g = onnxm::load_model(root + "/work/folded/vits_wnfold.onnx");
                     const Json* secnode = man_hybrid.find("sovits_vits")->find("w4hybrid");
                     patch_graph_inplace(g, root, root + "/wo-packs/sovits_vits_w4hybrid.npz", *secnode);
-                    fh.vits = freeeng::Plan::compile(g, "vits_baked");
-                    std::cerr << "[load] free plan vits_baked compiled in " << (int)ms_since(t0) << " ms, "
+                    fh.vits = nativeeng::Plan::compile(g, "vits_baked");
+                    std::cerr << "[load] native plan vits_baked compiled in " << (int)ms_since(t0) << " ms, "
                               << fh.vits->step_count() << " steps; rss " << rss_kb() / 1024 << " MB\n";
                 } else {
                     fh.vits = compile(root + "/host/packed_graphs/vits_wnfold.onnx", "vits");
@@ -605,94 +478,6 @@ int main(int argc, char** argv) {
                 }
             }  // fp32_graphs / packed load paths
         }
-#ifndef POTATO_FREE_ONLY
-        int spec_idx = 0;
-        for (auto& gs : specs) {
-            if (engine_free) break;
-            int idx = spec_idx++;
-            if (use_packed && (idx == 1 || idx == 2)) {
-                if (!pool_ready) {
-                    packed::set_kernel_threads(threads);
-                    std::map<std::string, bool> filter;
-                    for (auto f : {"t2s_first_stage_decoder_fp32.onnx", "t2s_stage_decoder_fp32.onnx"}) {
-                        Json side = JsonParser(read_text(root + "/host/packed_graphs/" + f + ".json")).parse();
-                        for (auto& pi : side.find("packed_inputs")->arr) filter[pi.find("tensor")->as_str()] = true;
-                    }
-                    pool_f.set_filter(filter);
-                    pool_f.load(root, man, "w4", {"gpt_first"});
-                    pool_s.set_filter(filter);
-                    pool_s.load(root, man, "w4", {"gpt_stage"});
-                    domain = packed::make_domain_full();
-                    pool_ready = true;
-                    std::cerr << "[pool] first: entries " << pool_f.entries()
-                              << "; stage: entries " << pool_s.entries()
-                              << "; store unique " << blob_store->unique_bytes()
-                              << " B; logical " << pool_f.logical_bytes() + pool_s.logical_bytes()
-                              << " B; rss " << rss_kb() / 1024 << " MB\n";
-                }
-                Ort::SessionOptions opts;
-                opts.SetIntraOpNumThreads(ort_threads);
-                if (no_arena) opts.DisableCpuMemArena();
-                opts.SetGraphOptimizationLevel(opt_level == "basic" ? GraphOptimizationLevel::ORT_ENABLE_BASIC
-                                                                    : GraphOptimizationLevel::ORT_ENABLE_ALL);
-                opts.Add(domain);
-                auto bytes = read_file(root + "/host/packed_graphs/" + gs.tpl);
-                auto t0 = Clock::now();
-                (idx == 1 ? gpt_first_p : gpt_stage_p).init(env, bytes.data(), bytes.size(), opts);
-                std::cerr << "[load] packed session " << gs.tpl << " ready in " << (int)ms_since(t0)
-                          << " ms; rss " << rss_kb() / 1024 << " MB\n";
-                continue;
-            }
-            if (use_packed && idx == 3 && !vits_baked) {
-                // vits packed residency (S10 step 2): E-pack tensors stay
-                // packed in pool_v (shared store); the graph runs
-                // potato::PackedConv / PackedConvTranspose / PackedGather.
-                if (!pool_ready) { std::cerr << "internal: domain not ready for vits\n"; return 1; }
-                Json side = JsonParser(read_text(root + "/host/packed_graphs/vits_wnfold.onnx.json")).parse();
-                std::map<std::string, bool> filter;
-                for (auto& pi : side.find("packed_inputs")->arr) filter[pi.find("tensor")->as_str()] = true;
-                pool_v.set_filter(filter);
-                pool_v.load(root, man_hybrid, "w4hybrid", {"sovits_vits"});
-                Ort::SessionOptions opts;
-                opts.SetIntraOpNumThreads(ort_threads);
-                if (no_arena) opts.DisableCpuMemArena();
-                opts.SetGraphOptimizationLevel(opt_level == "basic" ? GraphOptimizationLevel::ORT_ENABLE_BASIC
-                                                                    : GraphOptimizationLevel::ORT_ENABLE_ALL);
-                opts.Add(domain);
-                auto bytes = read_file(root + "/host/packed_graphs/vits_wnfold.onnx");
-                auto t0 = Clock::now();
-                vits_p.init(env, bytes.data(), bytes.size(), opts);
-                vits_packed = true;
-                std::cerr << "[load] packed session vits_wnfold.onnx ready in " << (int)ms_since(t0)
-                          << " ms; pool_v entries " << pool_v.entries() << "; store unique "
-                          << blob_store->unique_bytes() << " B; rss " << rss_kb() / 1024 << " MB\n";
-                continue;
-            }
-            char packname[64];
-            if (strstr(gs.packfmt, "%d")) snprintf(packname, 64, gs.packfmt, gpt_bits);
-            else snprintf(packname, 64, "%s", gs.packfmt);
-            std::string rep;
-            const Json* secnode = gs.manifest->find(gs.sec)->find(gs.schemekey ? gs.schemekey : scheme.c_str());
-            auto patched = load_and_patch(root + "/work/folded/" + gs.tpl, root + "/wo-packs/" + packname,
-                                          *secnode, gs.schemekey ? gs.schemekey : scheme.c_str(), rep);
-            std::cerr << "[load] " << rep << "\n";
-            if (!emit_dir.empty()) {
-                write_file(emit_dir + "/patched_" + gs.tpl, (const uint8_t*)patched.data(), patched.size());
-                continue;
-            }
-            auto t0 = Clock::now();
-            sessions.push_back(make_session(env, patched, threads, no_arena, opt_level));
-            std::cerr << "[load] session ready in " << (int)ms_since(t0) << " ms; rss " << rss_kb() / 1024 << " MB\n";
-        }
-#endif  // !POTATO_FREE_ONLY
-        // In packed mode with baked vits, sessions holds [encoder, vits];
-        // with vits packed residency it holds [encoder] only; baked mode
-        // holds all 4. vits_sess is only dereferenced when !vits_packed
-        // (and never in free mode, which has no ORT sessions at all).
-#ifndef POTATO_FREE_ONLY
-        SessionPack* vits_sess_p = nullptr;
-        if (!engine_free) vits_sess_p = &(vits_packed ? sessions[0] : (use_packed ? sessions[1] : sessions[3]));
-#endif
         if (!emit_dir.empty()) { std::cerr << "[emit] patched models written to " << emit_dir << "\n"; return 0; }
 
         G2P g2p;
@@ -755,9 +540,6 @@ int main(int argc, char** argv) {
         std::cerr << "[load] g2p + refpack index ready (" << rt_index.size()
                   << " saved runtime refs); boot " << (int)ms_since(t_boot) << " ms; rss " << rss_kb() / 1024 << " MB\n";
 
-#ifndef POTATO_FREE_ONLY
-        Ort::AllocatorWithDefaultOptions alloc;
-#endif
         std::map<std::string, std::map<std::string, RpkTensor>> refcache;
         auto get_ref = [&](const std::string& tag) -> const std::map<std::string, RpkTensor>& {
             auto it = refcache.find(tag);
@@ -795,7 +577,6 @@ int main(int argc, char** argv) {
             snprintf(key, sizeof key, "rt:%016llx", (unsigned long long)h);
             auto it = refcache.find(key);
             if (it == refcache.end()) {
-                if (!engine_free) throw std::runtime_error("ref_wav requires --engine free");
                 if (!rt_ext_ready) {
                     if (rt_ext_failed) throw std::runtime_error("runtime reference extraction unavailable");
                     std::string err;
@@ -906,48 +687,33 @@ int main(int argc, char** argv) {
 
                 // ---- GPT encoder ----
                 t0 = Clock::now();
-#ifndef POTATO_FREE_ONLY
-                std::vector<Ort::Value> enc_out;
-#endif
-                std::map<std::string, freeeng::Tensor> fenc_out;
+                std::map<std::string, nativeeng::Tensor> fenc_out;
                 int64_t plen = 0;
-                if (engine_free) {
-                    std::map<std::string, freeeng::Tensor> ein;
+                {
+                    std::map<std::string, nativeeng::Tensor> ein;
                     ein.emplace("ref_seq", ft_from_rpk(ref_seq));
-                    freeeng::Tensor tt; tt.dtype = 7; tt.data = (const uint8_t*)text_ids.data(); tt.shape = {1, L};
+                    nativeeng::Tensor tt; tt.dtype = 7; tt.data = (const uint8_t*)text_ids.data(); tt.shape = {1, L};
                     ein.emplace("text_seq", tt);
                     ein.emplace("ref_bert", ft_from_rpk(ref_bert));
-                    freeeng::Tensor tb; tb.dtype = 1; tb.data = (const uint8_t*)text_bert.data(); tb.shape = {L, 1024};
+                    nativeeng::Tensor tb; tb.dtype = 1; tb.data = (const uint8_t*)text_bert.data(); tb.shape = {L, 1024};
                     ein.emplace("text_bert", tb);
                     ein.emplace("ssl_content", ft_from_rpk(ssl));
                     fenc_out = fh.enc->run(ein);
                     plen = fenc_out.at("prompts").shape[1];
                 }
-#ifndef POTATO_FREE_ONLY
-                else {
-                    std::vector<Ort::Value> enc_in;
-                    enc_in.push_back(i64_tensor(alloc, ref_seq.i64(), ref_seq.shape));
-                    enc_in.push_back(i64_tensor(alloc, text_ids.data(), {1, L}));
-                    enc_in.push_back(f32_tensor(alloc, ref_bert.f32(), ref_bert.shape));
-                    enc_in.push_back(f32_tensor(alloc, text_bert.data(), {L, 1024}));
-                    enc_in.push_back(f32_tensor(alloc, ssl.f32(), ssl.shape));
-                    enc_out = sessions[0].session->Run(Ort::RunOptions{nullptr}, sessions[0].in_ptrs.data(), enc_in.data(), enc_in.size(), sessions[0].out_ptrs.data(), sessions[0].out_names.size());
-                    plen = enc_out[1].GetTensorTypeAndShapeInfo().GetShape()[1];
-                }
-#endif
                 double t_enc = ms_since(t0);
 
                 // ---- first stage + decode loop ----
                 std::vector<int64_t> gen;
                 int steps = 0;
                 double t_first = 0, t_dec = 0;
-                if (engine_free) {
-                    // Name-bound protocol on free plans (same as
+                {
+                    // Name-bound protocol on native plans (same as
                     // tf_check_free): stage state ping-pongs between
                     // two Plan instances so the previous step's outputs
                     // feed back as inputs without copies.
                     t0 = Clock::now();
-                    std::map<std::string, freeeng::Tensor> fin;
+                    std::map<std::string, nativeeng::Tensor> fin;
                     fin.emplace("x", fenc_out.at("x"));
                     fin.emplace("prompts", fenc_out.at("prompts"));
                     auto fstate = fh.first->run(fin);
@@ -990,8 +756,8 @@ int main(int argc, char** argv) {
                     // receives the real past tensors (copied in);
                     // later runs pass them as missing and the plans
                     // read/append the cache buffers directly.
-                    static const bool use_kv = std::getenv("POTATO_NO_KV") == nullptr;
-                    auto kvc = use_kv ? freeeng::make_kv_cache() : nullptr;
+                    static const bool use_kv = std::getenv("V2PP_NO_KV") == nullptr;
+                    auto kvc = use_kv ? nativeeng::make_kv_cache() : nullptr;
                     if (kvc) {
                         fh.stage_a->set_kv_cache(kvc);
                         fh.stage_b->set_kv_cache(kvc);
@@ -1016,17 +782,17 @@ int main(int argc, char** argv) {
                     int lg_slot_b = slot_of(b_out, "logits_penalized");
                     if (y_slot_a < 0 || y_slot_b < 0 || lg_slot_a < 0 || lg_slot_b < 0)
                         throw std::runtime_error("stage outputs missing y/logits_penalized");
-                    std::vector<freeeng::Tensor> state(a_in.size());
+                    std::vector<nativeeng::Tensor> state(a_in.size());
                     {
                         // fstate is in fh.first's output order.
                         const auto& fo = fh.first->output_names();
-                        std::vector<freeeng::Tensor> fvec(fo.size());
+                        std::vector<nativeeng::Tensor> fvec(fo.size());
                         for (size_t i = 0; i < fo.size(); i++) fvec[i] = fstate.at(fo[i]);
                         for (size_t i = 0; i < state.size(); i++) state[i] = fvec[perm_first_a[i]];
                     }
                     bool use_a = true;
                     while (gen.back() != EOS_ID && steps < MAX_STEPS) {
-                        std::vector<freeeng::Tensor> out =
+                        std::vector<nativeeng::Tensor> out =
                             (use_a ? fh.stage_a : fh.stage_b)->run_vec(state);
                         steps++;
                         const auto& lg = out[use_a ? lg_slot_a : lg_slot_b];
@@ -1040,113 +806,21 @@ int main(int argc, char** argv) {
                         gen.push_back(nxt);
                         const std::vector<int>& perm = use_a ? perm_ab : perm_ba;
                         const std::vector<char>& pmask = use_a ? past_mask_b : past_mask_a;
-                        state.assign(perm.size(), freeeng::Tensor{});
+                        state.assign(perm.size(), nativeeng::Tensor{});
                         for (size_t i = 0; i < perm.size(); i++)
-                            state[i] = (use_kv && pmask[i]) ? freeeng::Tensor{} : out[perm[i]];
+                            state[i] = (use_kv && pmask[i]) ? nativeeng::Tensor{} : out[perm[i]];
                         use_a = !use_a;
                     }
                     t_dec = ms_since(t0);
                     fh.first->release_arena();  // stage plans own the live state now
                 }
-#ifndef POTATO_FREE_ONLY
-                else if (use_packed) {
-                    // Name-bound protocol (same as tf_check): state tensors are
-                    // carried by graph input/output name, weights come from
-                    // each graph's own pool as zero-copy views on every Run.
-                    t0 = Clock::now();
-                    std::map<std::string, Ort::Value> pstate;
-                    {
-                        std::map<std::string, Ort::Value> fin;
-                        std::vector<std::string> want;
-                        for (auto& n : gpt_first_p.in_names) if (!pool_f.has(n)) want.push_back(n);
-                        if (want.size() != 2) throw std::runtime_error("packed first stage: unexpected state inputs");
-                        fin.emplace(want[0], std::move(enc_out[0]));
-                        fin.emplace(want[1], std::move(enc_out[1]));
-                        pstate = gpt_first_p.run(fin, &pool_f);
-                    }
-                    t_first = ms_since(t0);
-                    {
-                        auto& y0 = pstate.at(gpt_first_p.out_names[0]);
-                        auto* yd = y0.GetTensorMutableData<int64_t>();
-                        auto ys = y0.GetTensorTypeAndShapeInfo().GetShape();
-                        gen.push_back(yd[ys[1] - 1]);
-                    }
-                    t0 = Clock::now();
-                    std::mt19937_64 rng((uint64_t)seed);
-                    const std::string& yname = gpt_stage_p.out_names[0];
-                    while (gen.back() != EOS_ID && steps < MAX_STEPS) {
-                        // Stage graph input names differ from the state/output
-                        // names: iy <- y, iy_emb <- y_emb, past_* <- present_*
-                        // (same rename tf_check uses; baked mode hides it by
-                        // feeding positionally).
-                        std::map<std::string, Ort::Value> sin;
-                        sin["iy"] = std::move(pstate.at("y"));
-                        sin["iy_emb"] = std::move(pstate.at("y_emb"));
-                        for (auto& [n, v] : pstate) {
-                            if (n.rfind("present_k_", 0) == 0) sin["past_k_" + n.substr(10)] = std::move(v);
-                            else if (n.rfind("present_v_", 0) == 0) sin["past_v_" + n.substr(10)] = std::move(v);
-                        }
-                        pstate.clear();
-                        pstate = gpt_stage_p.run(sin, &pool_s);
-                        steps++;
-                        auto& lg = pstate.at("logits_penalized");
-                        const float* logits = lg.GetTensorData<float>();
-                        size_t lnum = lg.GetTensorTypeAndShapeInfo().GetElementCount();
-                        const float* last_row = logits + (lnum - VOCAB);
-                        int64_t nxt = sample_token(last_row, VOCAB, top_k, top_p, temperature, rng, greedy);
-                        auto& yv = pstate.at(yname);
-                        auto* yd = yv.GetTensorMutableData<int64_t>();
-                        auto ys = yv.GetTensorTypeAndShapeInfo().GetShape();
-                        yd[ys[1] - 1] = nxt;
-                        gen.push_back(nxt);
-                    }
-                    t_dec = ms_since(t0);
-                } else {
-                    t0 = Clock::now();
-                    std::vector<Ort::Value> first_in;
-                    first_in.push_back(std::move(enc_out[0]));
-                    first_in.push_back(std::move(enc_out[1]));
-                    auto cur = sessions[1].session->Run(Ort::RunOptions{nullptr}, sessions[1].in_ptrs.data(), first_in.data(), first_in.size(), sessions[1].out_ptrs.data(), sessions[1].out_names.size());
-                    t_first = ms_since(t0);
-                    // cur: [y, y_emb, kv x48]
-                    {
-                        auto* yd = cur[0].GetTensorMutableData<int64_t>();
-                        auto ys = cur[0].GetTensorTypeAndShapeInfo().GetShape();
-                        gen.push_back(yd[ys[1] - 1]);
-                    }
-                    t0 = Clock::now();
-                    std::mt19937_64 rng((uint64_t)seed);
-                    while (gen.back() != EOS_ID && steps < MAX_STEPS) {
-                        std::vector<Ort::Value> st_in;
-                        st_in.reserve(cur.size());
-                        for (auto& v : cur) st_in.push_back(std::move(v));
-                        auto out = sessions[2].session->Run(Ort::RunOptions{nullptr}, sessions[2].in_ptrs.data(), st_in.data(), st_in.size(), sessions[2].out_ptrs.data(), sessions[2].out_names.size());
-                        steps++;
-                        // out: [y, y_emb, stop, kv x48, logits]
-                        // logits_penalized is a flat [1025] vector (last position only).
-                        const float* logits = out.back().GetTensorData<float>();
-                        size_t lnum = out.back().GetTensorTypeAndShapeInfo().GetElementCount();
-                        const float* last_row = logits + (lnum - VOCAB);
-                        int64_t nxt = sample_token(last_row, VOCAB, top_k, top_p, temperature, rng, greedy);
-                        auto* yd = out[0].GetTensorMutableData<int64_t>();
-                        auto ys = out[0].GetTensorTypeAndShapeInfo().GetShape();
-                        yd[ys[1] - 1] = nxt;
-                        gen.push_back(nxt);
-                        cur.clear();
-                        cur.push_back(std::move(out[0]));
-                        cur.push_back(std::move(out[1]));
-                        for (size_t k = 3; k + 1 < out.size(); k++) cur.push_back(std::move(out[k]));  // skip stop (idx2) and logits (last)
-                    }
-                    t_dec = ms_since(t0);
-                }
-#endif
 
                 // pred_semantic = tokens before first EOS
                 std::vector<int64_t> pred;
                 for (auto tk : gen) { if (tk >= EOS_ID) break; pred.push_back(tk); }
                 if (pred.empty()) throw std::runtime_error("empty semantic sequence");
 
-                // Streaming (free engine, packed vits only):
+                // Streaming (native engine, packed vits only):
                 // "stream": true runs the vits front once for the
                 // latent z, then synthesizes the purely convolutional
                 // decoder (split graphs, tools/split_vits.py) in
@@ -1175,24 +849,15 @@ int main(int argc, char** argv) {
 
                 // ---- vits ----
                 t0 = Clock::now();
-#ifndef POTATO_FREE_ONLY
-                std::vector<Ort::Value> vits_in;
-                vits_in.push_back(i64_tensor(alloc, text_ids.data(), {1, L}));
-                vits_in.push_back(i64_tensor(alloc, pred.data(), {1, 1, (int64_t)pred.size()}));
-                vits_in.push_back(f32_tensor(alloc, ref.at("ge").f32(), ref.at("ge").shape));
-                vits_in.push_back(f32_tensor(alloc, ref.at("ge_advanced").f32(), ref.at("ge_advanced").shape));
-                std::vector<Ort::Value> vout;
-                Ort::Value vout_packed(nullptr);
-#endif
                 std::vector<float> audio_free;
                 const float* audio = nullptr;
                 size_t n_audio = 0;
-                if (engine_free) {
+                {
                     auto make_vits_feed = [&]() {
-                        std::map<std::string, freeeng::Tensor> vin;
-                        freeeng::Tensor vt; vt.dtype = 7; vt.data = (const uint8_t*)text_ids.data(); vt.shape = {1, L};
+                        std::map<std::string, nativeeng::Tensor> vin;
+                        nativeeng::Tensor vt; vt.dtype = 7; vt.data = (const uint8_t*)text_ids.data(); vt.shape = {1, L};
                         vin.emplace("text_seq", vt);
-                        freeeng::Tensor vp; vp.dtype = 7; vp.data = (const uint8_t*)pred.data(); vp.shape = {1, 1, (int64_t)pred.size()};
+                        nativeeng::Tensor vp; vp.dtype = 7; vp.data = (const uint8_t*)pred.data(); vp.shape = {1, 1, (int64_t)pred.size()};
                         vin.emplace("pred_semantic", vp);
                         vin.emplace("ge", ft_from_rpk(ref.at("ge")));
                         vin.emplace("ge_advanced", ft_from_rpk(ref.at("ge_advanced")));
@@ -1215,7 +880,7 @@ int main(int argc, char** argv) {
                             }
                             const std::string ZN = "/vq_model/Mul_2_output_0";
                             auto fout = fh.vits_front->run(make_vits_feed());
-                            const freeeng::Tensor& zt = fout.at(ZN);
+                            const nativeeng::Tensor& zt = fout.at(ZN);
                             if (zt.dtype != 1 || zt.shape.size() != 3)
                                 throw std::runtime_error("vits front: unexpected latent shape");
                             const int64_t C = zt.shape[1], F = zt.shape[2];
@@ -1244,8 +909,8 @@ int main(int argc, char** argv) {
                                 for (int64_t c = 0; c < C; c++)
                                     std::copy(z.begin() + (size_t)c * F + cs, z.begin() + (size_t)c * F + ce,
                                               zslice.begin() + (size_t)c * (ce - cs));
-                                std::map<std::string, freeeng::Tensor> din;
-                                freeeng::Tensor zv; zv.dtype = 1; zv.data = (const uint8_t*)zslice.data(); zv.shape = {1, C, ce - cs};
+                                std::map<std::string, nativeeng::Tensor> din;
+                                nativeeng::Tensor zv; zv.dtype = 1; zv.data = (const uint8_t*)zslice.data(); zv.shape = {1, C, ce - cs};
                                 din.emplace(ZN, zv);
                                 din.emplace("ge", ft_from_rpk(ref.at("ge")));
                                 auto dout = fh.vits_dec->run(din);
@@ -1280,7 +945,7 @@ int main(int argc, char** argv) {
                     }
                     if (!streamed) {
                         if (want_stream && !fh.vits_split)
-                            notes.push_back("stream not used: split vits graphs only exist on the packed free path");
+                            notes.push_back("stream not used: split vits graphs only exist on the packed native path");
                         else if (want_stream && T <= chunk_tokens)
                             notes.push_back("stream not used: sequence fits one chunk");
                         audio_free = run_vits_full();
@@ -1288,25 +953,6 @@ int main(int argc, char** argv) {
                     audio = audio_free.data();
                     n_audio = audio_free.size();
                 }
-#ifndef POTATO_FREE_ONLY
-                else if (vits_packed) {
-                    std::map<std::string, Ort::Value> vin;
-                    vin.emplace("text_seq", std::move(vits_in[0]));
-                    vin.emplace("pred_semantic", std::move(vits_in[1]));
-                    vin.emplace("ge", std::move(vits_in[2]));
-                    vin.emplace("ge_advanced", std::move(vits_in[3]));
-                    auto pout = vits_p.run(vin, &pool_v);
-                    auto it = pout.find("audio");
-                    if (it == pout.end()) throw std::runtime_error("packed vits: no audio output");
-                    vout_packed = std::move(it->second);
-                    audio = vout_packed.GetTensorData<float>();
-                    n_audio = vout_packed.GetTensorTypeAndShapeInfo().GetElementCount();
-                } else {
-                    vout = vits_sess_p->session->Run(Ort::RunOptions{nullptr}, vits_sess_p->in_ptrs.data(), vits_in.data(), vits_in.size(), vits_sess_p->out_ptrs.data(), 1);
-                    audio = vout[0].GetTensorData<float>();
-                    n_audio = vout[0].GetTensorTypeAndShapeInfo().GetElementCount();
-                }
-#endif
                 double t_vits = ms_since(t0);
 
                 // Output stage (DEESS.md v2): deess2air before silence trimming.
@@ -1378,9 +1024,9 @@ int main(int argc, char** argv) {
                 std::cout << "{\"error\": \"" << json_escape(e.what()) << "\"}" << std::endl;
             }
         }
-        if (engine_free) {
+        {
             auto mb = [](size_t b) { return b / 1048576.0; };
-            std::cerr << "[free] final arenas MB: enc " << mb(fh.enc->arena_bytes()) << ", first "
+            std::cerr << "[native] final arenas MB: enc " << mb(fh.enc->arena_bytes()) << ", first "
                       << mb(fh.first->arena_bytes()) << ", stage_a " << mb(fh.stage_a->arena_bytes())
                       << ", stage_b " << mb(fh.stage_b->arena_bytes()) << ", vits "
                       << mb(fh.vits->arena_bytes()) << "; rss " << rss_kb() / 1024 << " MB\n";

@@ -1,5 +1,5 @@
-// Packed residency for the vits (SoVITS) graph: potato::PackedConv,
-// potato::PackedConvTranspose, potato::PackedGather.
+// Packed residency for the vits (SoVITS) graph: v2pp::PackedConv,
+// v2pp::PackedConvTranspose, v2pp::PackedGather.
 //
 // The E hybrid pack's quantized tensors stay packed in memory; each op
 // dequantizes only the block of output channels it is about to compute
@@ -26,8 +26,8 @@
 // S10 for the target-device table.
 //
 // The kernel-side declarations (dequant_row, VcStats, tiers, the three
-// kernel entry points) live in vits_kernels.h, split out in ORT-free
-// phase 2 so the free engine links the kernels without this ORT glue
+// kernel entry points) live in vits_kernels.h, split out in native
+// phase 2 so the native engine links the kernels without this ORT glue
 // header. This header keeps the OrtCustomOp plumbing only.
 #pragma once
 
@@ -203,7 +203,7 @@ inline const OrtCustomOp& packed_gather_op() {
 
 // Full domain: GPT PackedMatMul + the vits ops.
 inline Ort::CustomOpDomain make_domain_full() {
-    Ort::CustomOpDomain domain("potato");
+    Ort::CustomOpDomain domain("v2pp");
     domain.Add(&packed_op());
     domain.Add(&packed_conv_op());
     domain.Add(&packed_conv_transpose_op());

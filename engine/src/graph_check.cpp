@@ -1,4 +1,4 @@
-// graph_check: generic free-engine vs ORT bisect tool. Runs one
+// graph_check: generic native-engine vs ORT bisect tool. Runs one
 // ONNX graph with .npy inputs and compares named outputs against
 // .npy references (saved from an ORT run, cast to float32).
 //
@@ -20,7 +20,7 @@
 #include <vector>
 
 #include "cpu.h"
-#include "free_engine.h"
+#include "native_engine.h"
 #include "onnx_model.h"
 
 static std::vector<uint8_t> read_file(const std::string& path) {
@@ -106,7 +106,7 @@ static float f16_to_f32(uint16_t h) {
 
 // Materialize any engine output tensor to flat float (row-major),
 // following strides when present.
-static std::vector<float> materialize_f(const freeeng::Tensor& t) {
+static std::vector<float> materialize_f(const nativeeng::Tensor& t) {
     std::vector<float> out((size_t)t.numel());
     auto rd = [&](int64_t off) -> float {
         switch (t.dtype) {
@@ -202,10 +202,10 @@ int main(int argc, char** argv) {
         std::map<std::string, Npy> npys;
         std::map<std::string, std::vector<int64_t>> i64_bufs;
         std::map<std::string, std::vector<float>> f32_bufs;
-        std::map<std::string, freeeng::Tensor> ins;
+        std::map<std::string, nativeeng::Tensor> ins;
         for (auto& kv : in_paths) {
             Npy n = read_npy(kv.second);
-            freeeng::Tensor t;
+            nativeeng::Tensor t;
             t.shape = n.shape;
             if (n.descr == "<i8") {
                 t.dtype = 7;
@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
         }
         onnxm::Graph g = onnxm::load_model(graph_path);
         auto t0 = std::chrono::steady_clock::now();
-        auto plan = freeeng::Plan::compile(g, "graph_check");
+        auto plan = nativeeng::Plan::compile(g, "graph_check");
         auto t1 = std::chrono::steady_clock::now();
         auto outs = plan->run(ins);
         auto t2 = std::chrono::steady_clock::now();

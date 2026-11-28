@@ -1,5 +1,5 @@
 // hubert_check: run the HuBERT graph (converted fp32 external
-// weights, see tools/convert_fp16_external.py) on the free engine
+// weights, see tools/convert_fp16_external.py) on the native engine
 // and compare last_hidden_state against the ORT output and the
 // shipped refpack tensor for the same reference clip.
 //
@@ -20,7 +20,7 @@
 #include <vector>
 
 #include "cpu.h"
-#include "free_engine.h"
+#include "native_engine.h"
 #include "onnx_model.h"
 
 using Clock = std::chrono::steady_clock;
@@ -58,7 +58,7 @@ static std::vector<float> read_npy_f32(const std::string& path) {
 // Plan outputs may be strided views (a graph ending in Transpose
 // returns the view, not a materialized copy). Flatten in logical
 // order before comparing.
-static std::vector<float> materialize(const freeeng::Tensor& t) {
+static std::vector<float> materialize(const nativeeng::Tensor& t) {
     std::vector<float> out((size_t)t.numel());
     const float* p = (const float*)t.data;
     if (t.strides.empty()) {
@@ -108,12 +108,12 @@ int main(int argc, char** argv) {
             auto audio = read_npy_f32(argv[2]);
             auto ref = read_npy_f32(argv[3]);
             onnxm::Graph g = onnxm::load_model(argv[1]);
-            auto plan = freeeng::Plan::compile(g, "bisect");
-            freeeng::Tensor in;
+            auto plan = nativeeng::Plan::compile(g, "bisect");
+            nativeeng::Tensor in;
             in.dtype = 1;
             in.data = (const uint8_t*)audio.data();
             in.shape = {1, (int64_t)audio.size()};
-            std::map<std::string, freeeng::Tensor> ins;
+            std::map<std::string, nativeeng::Tensor> ins;
             ins.emplace(g.inputs[0].name, in);
             auto outs = plan->run(ins);
             const auto& out = outs.begin()->second;
@@ -159,13 +159,13 @@ int main(int argc, char** argv) {
         auto ssl_rpk = read_npy_f32(dir + "/ssl_rpk.npy");
         auto t0 = Clock::now();
         onnxm::Graph g = onnxm::load_model(dir + "/hubert/chinese-hubert-base.onnx");
-        auto plan = freeeng::Plan::compile(g, "hubert");
+        auto plan = nativeeng::Plan::compile(g, "hubert");
         double t_compile = ms_since(t0);
-        freeeng::Tensor in;
+        nativeeng::Tensor in;
         in.dtype = 1;
         in.data = (const uint8_t*)audio.data();
         in.shape = {1, (int64_t)audio.size()};
-        std::map<std::string, freeeng::Tensor> ins;
+        std::map<std::string, nativeeng::Tensor> ins;
         ins.emplace("input_values", in);
         t0 = Clock::now();
         auto outs = plan->run(ins);
@@ -179,8 +179,8 @@ int main(int argc, char** argv) {
         size_t n = std::min(flat.size(), ssl_ort.size());
         Stats so = compare(o, ssl_ort.data(), n);
         Stats sr = compare(o, ssl_rpk.data(), n);
-        std::printf("{\"free_vs_ort\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
-                    "\"free_vs_rpk\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
+        std::printf("{\"native_vs_ort\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
+                    "\"native_vs_rpk\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
                     "\"compile_ms\": %.0f, \"run_ms\": %.0f}\n",
                     so.corr, so.relrms, so.maxerr, sr.corr, sr.relrms, sr.maxerr, t_compile, t_run);
         return 0;

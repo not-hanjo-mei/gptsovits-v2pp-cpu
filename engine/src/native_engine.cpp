@@ -1,10 +1,10 @@
-// ORT-free static-plan engine: plan compiler + executor + kernels.
-// Design notes live in ORT-FREE.md. This file includes packed_core.h
+// Native static-plan engine: plan compiler + executor + kernels.
+// This file includes packed_core.h
 // (split out of packed.h: the thread pool, the fused-dequant kernels
 // packed::gemm_* and the BlobStore -- none of them reference ORT, and
 // binaries built on this engine link no onnxruntime library; verify
 // with ldd). packed.h re-includes packed_core.h and adds the ORT glue.
-#include "free_engine.h"
+#include "native_engine.h"
 
 #include <algorithm>
 #include <chrono>
@@ -22,9 +22,9 @@
 #include "avx2_kernels.h"  // M2: AVX2/FMA kernels for the generic fp32 path
 #include "cpu.h"
 #include "packed_core.h"
-#include "vits_kernels.h"  // phase 2: packed conv/gather kernels (ORT-free header)
+#include "vits_kernels.h"  // phase 2: packed conv/gather kernels (native header)
 
-namespace freeeng {
+namespace nativeeng {
 
 struct KvCache {
     struct Slot {
@@ -88,7 +88,7 @@ std::vector<int64_t> rowmajor(const std::vector<int64_t>& shape) {
     return s;
 }
 
-[[noreturn]] void fail(const std::string& m) { throw std::runtime_error("free_engine: " + m); }
+[[noreturn]] void fail(const std::string& m) { throw std::runtime_error("native_engine: " + m); }
 
 // Read/write one element as double (slow generic path only).
 double read_d(const RT& t, int64_t off) {
@@ -1000,8 +1000,8 @@ bool unop_rows(UnOp op, const RT& A, RT& Y, double alpha, const int64_t* as, con
 // BINOP path histogram (diagnostics under FE_PROFILE): which k_binop
 // path serves each call, with time, elements and the slowest single
 // call per path. Printed by prof_print alongside the per-kind table.
-// Kept from the 2026-11-10 knife-5 diagnosis (ORT-FREE.md section
-// 12): walk_par is where decode's elementwise time lives.
+// Kept from the 2026-11-10 knife-5 diagnosis (design notes
+// section 12): walk_par is where decode's elementwise time lives.
 struct BinopPathStat { long n = 0; double us = 0; long long elems = 0; double max_us = 0; };
 static BinopPathStat g_binop_paths[6];
 static const char* g_binop_path_names[6] = {"f32_fast", "rows", "walk_par", "serial_odom", "generic_odom", "axis_rows"};
@@ -3293,7 +3293,7 @@ void lower_node(Compiler& C, const onnxm::Node& n) {
         return;
     }
 
-    // ---- PackedMatMul (potato domain) ----
+    // ---- PackedMatMul (v2pp domain) ----
     if (op == "PackedMatMul") {
         Step st;
         st.k = SK::PACKED;
@@ -3317,7 +3317,7 @@ void lower_node(Compiler& C, const onnxm::Node& n) {
         return;
     }
 
-    // ---- PackedConv / PackedConvTranspose / PackedGather (potato) ----
+    // ---- PackedConv / PackedConvTranspose / PackedGather (v2pp) ----
     // Glue only: the step resolves a PackedBinding through the same
     // lookup as PackedMatMul and calls the vits_kernels.cpp kernels --
     // the exact functions the ORT custom ops call (see vc_compute_impl
@@ -5006,7 +5006,7 @@ void lower_node(Compiler& C, const onnxm::Node& n) {
         return;
     }
 
-    fail_op("unsupported op in free engine (phase-1 GPT set)");
+    fail_op("unsupported op in native engine (phase-1 GPT set)");
 }
 
 
@@ -6730,7 +6730,7 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
     Impl& im = *std::static_pointer_cast<Impl>(impl_);
     if (inputs.size() != im.in_names.size()) fail("run_vec: input count mismatch");
     im.lookup = lookup_;
-    static const bool no_kv = std::getenv("POTATO_NO_KV") != nullptr;
+    static const bool no_kv = std::getenv("V2PP_NO_KV") != nullptr;
     im.kv = no_kv ? nullptr : kv_cache_;
     static const bool prof_run = std::getenv("FE_PROFILE") != nullptr;
     auto run_t0 = std::chrono::steady_clock::now();
@@ -6772,11 +6772,11 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
                 int64_t rows = t.shape.empty() ? 0 : t.shape[0];
                 int64_t rowf = rows > 0 ? t.numel() / rows : 0;
                 if (slot.len < 0 || slot.len != rows) {
-                    // POTATO_KV_INIT_CAP (rows) overrides the
+                    // V2PP_KV_INIT_CAP (rows) overrides the
                     // initial capacity; small values exercise the
                     // growth path in tests.
                     static const int64_t init_cap = [] {
-                        const char* e = std::getenv("POTATO_KV_INIT_CAP");
+                        const char* e = std::getenv("V2PP_KV_INIT_CAP");
                         return e ? std::atoll(e) : 1024;
                     }();
                     slot.reserve(std::max<int64_t>(rows * 2, init_cap), rowf);
@@ -6953,10 +6953,10 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
     size_t arena_total = plan_arena(work, im.arena, off_w);
     size_t out_total = plan_arena(outa, im.out_arena, off_o);
 #if defined(__linux__)
-    // POTATO_HUGEPAGES=1: ask THP to back the big arenas with 2 MB
+    // V2PP_HUGEPAGES=1: ask THP to back the big arenas with 2 MB
     // pages (advisory; the streaming kernels walk these end to end
     // every step). Experiment gate, default off.
-    static const bool hugepages = std::getenv("POTATO_HUGEPAGES") != nullptr;
+    static const bool hugepages = std::getenv("V2PP_HUGEPAGES") != nullptr;
     if (hugepages) {
         if (im.arena.size() >= (2u << 20)) madvise(im.arena.data(), im.arena.size(), MADV_HUGEPAGE);
         if (im.out_arena.size() >= (2u << 20)) madvise(im.out_arena.data(), im.out_arena.size(), MADV_HUGEPAGE);
@@ -7334,4 +7334,4 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
     return out;
 }
 
-}  // namespace freeeng
+}  // namespace nativeeng

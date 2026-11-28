@@ -1,4 +1,4 @@
-// ORT-free static-plan inference engine (see ORT-FREE.md for the design).
+// Native static-plan inference engine.
 //
 // A graph is compiled once into a Plan: a fixed sequence of kernel steps
 // over values whose shapes are affine expressions of a few runtime dim
@@ -21,7 +21,7 @@
 
 #include "onnx_model.h"
 
-namespace freeeng {
+namespace nativeeng {
 
 // Tensor view exchanged with the caller. Strides are in elements; an
 // empty strides vector means contiguous row-major.
@@ -50,7 +50,7 @@ struct PackedBinding {
 using PackedLookup = std::function<bool(const std::string& base, PackedBinding& out)>;
 
 // Shared KV cache state for stateful stage plans (see
-// Plan::set_kv_cache). Opaque; defined in free_engine.cpp.
+// Plan::set_kv_cache). Opaque; defined in native_engine.cpp.
 struct KvCache;
 std::shared_ptr<KvCache> make_kv_cache();
 
@@ -111,7 +111,7 @@ class Plan {
     std::vector<std::string> in_names_, out_names_;
     size_t arena_bytes_ = 0;
     size_t n_steps_ = 0;
-    std::shared_ptr<void> impl_;  // free_engine.cpp's internal Impl
+    std::shared_ptr<void> impl_;  // native_engine.cpp's internal Impl
 };
 
-}  // namespace freeeng
+}  // namespace nativeeng
