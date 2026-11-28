@@ -156,7 +156,7 @@ inline std::map<std::string, RestoredTensor> restore_pack(const Npz& npz,
             const auto& shape = shapes.at(name);
             // Weight-only packs view every tensor as (first dim, flattened rest);
             // for 2D weights this is exactly the GPT pack layout, and the vits
-            // hybrid pack flattens conv kernels the same way (see VITS-W4.md).
+            // hybrid pack flattens conv kernels the same way.
             int64_t numel = 1;
             for (auto d : shape) numel *= d;
             int64_t rows = shape[0], cols = numel / rows;

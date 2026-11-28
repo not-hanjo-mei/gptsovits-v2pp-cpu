@@ -30,8 +30,6 @@
 #include <map>
 #include <mutex>
 #include <tuple>
-#include <fcntl.h>
-#include <unistd.h>
 #include <vector>
 
 #include "cpu.h"
@@ -431,80 +429,6 @@ void conv_transpose1d_scalar_impl(const float* X, int64_t N, int64_t Ci, int64_t
     }
 }
 
-// ---- PCONV shape census (diagnostics) ----
-// Per executed conv shape: call count, output length, MAC, and the
-// dequant-vs-tile time split. Enabled by env PCONV_CENSUS=<path>; the
-// table is written at process exit (atexit). Zero cost when unset
-// (one cached getenv). Transpose phase convs appear with phase=1 and
-// their executed (Ci, O, Kp) geometry.
-struct PconvKey {
-    int64_t Ci, O, K, stride, dil;
-    int mode, phase;
-    bool operator<(const PconvKey& o) const {
-        return std::tie(Ci, O, K, stride, dil, mode, phase) <
-               std::tie(o.Ci, o.O, o.K, o.stride, o.dil, o.mode, o.phase);
-    }
-};
-struct PconvVal {
-    long long calls = 0, mac = 0, dq_us = 0, cp_us = 0, sum_lout = 0;
-};
-// Leaked on purpose: pconv_dump runs from atexit, and a function-local
-// static map would be destroyed BEFORE the dump if its construction
-// (first pconv_add) registered its destructor after the dump's atexit
-// registration -- the dump then traverses a destroyed tree (observed:
-// _Rb_tree_increment spinning in __cxa_finalize). Never destroy.
-std::map<PconvKey, PconvVal>& pconv_map() {
-    static auto* m = new std::map<PconvKey, PconvVal>();
-    return *m;
-}
-std::mutex& pconv_mu() {
-    static auto* m = new std::mutex();
-    return *m;
-}
-const char* pconv_path() {
-    static const char* p = std::getenv("PCONV_CENSUS");
-    return p;
-}
-void pconv_dump() {
-    const char* path = pconv_path();
-    if (!path) return;
-    std::string out;
-    char buf[512];
-    long long tot_cp = 0, tot_dq = 0;
-    for (auto& kv : pconv_map()) { tot_cp += kv.second.cp_us; tot_dq += kv.second.dq_us; }
-    std::vector<std::pair<PconvKey, PconvVal>> rows(pconv_map().begin(), pconv_map().end());
-    std::sort(rows.begin(), rows.end(),
-              [](const std::pair<PconvKey, PconvVal>& x, const std::pair<PconvKey, PconvVal>& y) {
-                  return x.second.cp_us > y.second.cp_us;
-              });
-    out += "# Ci O K stride dil mode phase | calls sum_lout mac dq_ms cp_ms cp_share%\n";
-    for (auto& kv : rows) {
-        const PconvKey& k = kv.first;
-        const PconvVal& v = kv.second;
-        std::snprintf(buf, sizeof buf, "%lld %lld %lld %lld %lld %d %d | %lld %lld %lld %.1f %.1f %.2f\n",
-                      (long long)k.Ci, (long long)k.O, (long long)k.K, (long long)k.stride,
-                      (long long)k.dil, k.mode, k.phase, v.calls, v.sum_lout, v.mac, v.dq_us / 1e3,
-                      v.cp_us / 1e3, tot_cp ? 100.0 * (double)v.cp_us / (double)tot_cp : 0.0);
-        out += buf;
-    }
-    std::snprintf(buf, sizeof buf, "# totals: cp_ms %.1f dq_ms %.1f\n", tot_cp / 1e3, tot_dq / 1e3);
-    out += buf;
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd >= 0) { (void)!write(fd, out.data(), out.size()); close(fd); }
-}
-void pconv_add(const PconvKey& k, long long mac, long long dq_us, long long cp_us, int64_t lout) {
-    if (!pconv_path()) return;
-    static std::once_flag once;
-    std::call_once(once, [] { std::atexit(pconv_dump); });
-    std::lock_guard<std::mutex> lk(pconv_mu());
-    PconvVal& v = pconv_map()[k];
-    v.calls++;
-    v.mac += mac;
-    v.dq_us += dq_us;
-    v.cp_us += cp_us;
-    v.sum_lout += lout;
-}
-
 // Tile choice: bench override > env V2PP_VITS_TILE > auto (NEON
 // tier when compiled in and detected). Returns 1 for the NEON tile,
 // 0 for the generic tile; the AVX2 dispatch on x86 is separate and
@@ -839,8 +763,6 @@ void conv1d_fast_impl(const float* X, int64_t N, int64_t Ci, int64_t L,
     long long cus = std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - cp0).count();
     vc_stats().compute_us += cus;
-    pconv_add({Ci, O, K, stride, dil, mode, w_override ? 1 : 0}, (long long)N * O * Lout * C,
-              dq_us, cus, Lout);
     vc_stats().total_mac += O * Lout * C;
     long long ms = cus / 1000;
     int b = ms < 1 ? 0 : ms < 5 ? 1 : ms < 20 ? 2 : ms < 50 ? 3 : ms < 200 ? 4 : 5;
