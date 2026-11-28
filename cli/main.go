@@ -29,7 +29,7 @@ import (
 // tts_host. It is a standalone variable so that when tts_host
 // drops its --engine flag, emptying this slice is the only
 // change needed here.
-var hostEngineArgs = []string{"--engine", "free"}
+var hostEngineArgs = []string{}
 
 // ---------------------------------------------------------------------------
 // tts_host process handling
