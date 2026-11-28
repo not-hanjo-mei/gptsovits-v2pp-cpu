@@ -1,10 +1,10 @@
 // Micro-benchmark + numeric cross-check for the W4 GEMV tiers
 // (packed_core.h), no ORT, no engine. Timing goes through the public
-// dispatchers, so the POTATO_GEMV_I8 / POTATO_NEON_GEMV environment
+// dispatchers, so the V2PP_GEMV_I8 / V2PP_NEON_GEMV environment
 // selects the variant exactly as in production:
-//   POTATO_GEMV_I8=0                    fp32 floor (scalar A / block B)
-//   POTATO_GEMV_I8=0 POTATO_NEON_GEMV=1 fp32 NEON GEMV (aarch64)
-//   POTATO_GEMV_I8=sim                  portable integer i8 executor
+//   V2PP_GEMV_I8=0                    fp32 floor (scalar A / block B)
+//   V2PP_GEMV_I8=0 V2PP_NEON_GEMV=1 fp32 NEON GEMV (aarch64)
+//   V2PP_GEMV_I8=sim                  portable integer i8 executor
 //   (unset, aarch64 + SDOT)             NEON i8 executor (round-2 default)
 // The correctness section calls the executors directly and compares
 // against a double-precision dequantized reference; the portable and
@@ -82,10 +82,10 @@ int main(int argc, char** argv) {
     set_kernel_threads(threads);
     std::mt19937 rng(7);
     const cpu::Features& F = cpu::features();
-    std::printf("gemv_bench: arch=%s neon=%d sdot=%d threads=%d POTATO_GEMV_I8=%s POTATO_NEON_GEMV=%s\n",
+    std::printf("gemv_bench: arch=%s neon=%d sdot=%d threads=%d V2PP_GEMV_I8=%s V2PP_NEON_GEMV=%s\n",
                 F.arch, (int)F.neon, (int)F.sdot, threads,
-                std::getenv("POTATO_GEMV_I8") ? std::getenv("POTATO_GEMV_I8") : "(unset)",
-                std::getenv("POTATO_NEON_GEMV") ? std::getenv("POTATO_NEON_GEMV") : "(unset)");
+                std::getenv("V2PP_GEMV_I8") ? std::getenv("V2PP_GEMV_I8") : "(unset)",
+                std::getenv("V2PP_NEON_GEMV") ? std::getenv("V2PP_NEON_GEMV") : "(unset)");
 
     // ---------------- correctness (direct executor calls) ----------
     {
@@ -114,7 +114,7 @@ int main(int argc, char** argv) {
             err_stats(yw, ref, &mw, &rw);
             std::printf("check A K=%lld D=%lld: fp32 maxerr %.3e | i8-block maxerr %.3e rms %.3e | i8-wk maxerr %.3e rms %.3e",
                         (long long)s.K, (long long)s.D, m0, m1, r1, mw, rw);
-#if POTATO_PACKED_NEON
+#if V2PP_PACKED_NEON
             if (F.sdot) {
                 gemv_a_w4_i8_neon(X.data(), s.K, s.D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), y2.data());
                 double md = 0;
@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
             err_stats(y1, ref, &m1, &r1);
             std::printf("check B K=%lld D=%lld: i8-sim maxerr %.3e rms %.3e",
                         (long long)s.K, (long long)s.D, m1, r1);
-#if POTATO_PACKED_NEON
+#if V2PP_PACKED_NEON
             if (F.sdot) {
                 gemv_b_w4_i8_neon(X.data(), s.K, s.D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), y2.data());
                 double md = 0;
@@ -201,7 +201,7 @@ int main(int argc, char** argv) {
         };
         timeit("wk-portable", [&] { gemv_a_w4_i8_wk_portable(X.data(), K, D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), Y.data()); });
         timeit("block-portable", [&] { gemv_a_w4_i8_portable(X.data(), K, D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), Y.data()); });
-#if POTATO_PACKED_NEON
+#if V2PP_PACKED_NEON
         if (F.sdot) {
             timeit("wk-neon", [&] { gemv_a_w4_i8_wk_neon(X.data(), K, D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), Y.data()); });
             timeit("block-neon", [&] { gemv_a_w4_i8_neon(X.data(), K, D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), Y.data()); });

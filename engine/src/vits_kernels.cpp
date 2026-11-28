@@ -112,7 +112,7 @@ void conv_tile_generic(const float* Xn, int64_t L, const float* wbuf, int64_t C,
     }
 }
 
-#if POTATO_PACKED_NEON
+#if V2PP_PACKED_NEON
 // NEON tile (aarch64, ARMv8.0 baseline). Same tiling contract and
 // preconditions as the AVX2 tile: stride == 1 and (K-1)*dil <= 64,
 // task = LT positions x up-to-4 output channels, weights pre-
@@ -398,7 +398,7 @@ void conv_tile_neon(const float* Xn, int64_t L, const float* wbuf, int64_t C, in
         }
     }
 }
-#endif  // POTATO_PACKED_NEON
+#endif  // V2PP_PACKED_NEON
 
 
 // Generic scalar ConvTranspose (gather form). Fallback for dilation != 1;
@@ -505,7 +505,7 @@ void pconv_add(const PconvKey& k, long long mac, long long dq_us, long long cp_u
     v.sum_lout += lout;
 }
 
-// Tile choice: bench override > env POTATO_VITS_TILE > auto (NEON
+// Tile choice: bench override > env V2PP_VITS_TILE > auto (NEON
 // tier when compiled in and detected). Returns 1 for the NEON tile,
 // 0 for the generic tile; the AVX2 dispatch on x86 is separate and
 // precedes this.
@@ -517,13 +517,13 @@ int vits_tile_pick() {
     int ov = vits_tile_ovr().load(std::memory_order_relaxed);
     if (ov >= 0) return ov;
     static const int env = [] {
-        const char* e = std::getenv("POTATO_VITS_TILE");
+        const char* e = std::getenv("V2PP_VITS_TILE");
         if (e && !std::strcmp(e, "generic")) return 0;
         if (e && !std::strcmp(e, "neon")) return 1;
         return -1;
     }();
     if (env >= 0) return env;
-#if POTATO_PACKED_NEON
+#if V2PP_PACKED_NEON
     return cpu::features().neon ? 1 : 0;
 #else
     return 0;
@@ -601,7 +601,7 @@ __attribute__((target("avx2,fma"))) void conv_tile_avx2_intr(
     }
 }
 
-#if defined(POTATO_HAVE_ASM_TILE)
+#if defined(V2PP_HAVE_ASM_TILE)
 // Hand-written assembly core (conv16_asm.S): one interior
 // 16-position chunk, 4 output channels, even Ci. It walks input
 // channels in pairs, so each accumulator's two FMA hits per tap
@@ -612,11 +612,11 @@ __attribute__((target("avx2,fma"))) void conv_tile_avx2_intr(
 // interleave, so results differ from the sequential tile at the
 // 1e-5 level (same class as FMA contraction). Micro-bench on the
 // EPYC box (192->192 K=11, 1 thread): 50.4 vs 39.3 GMAC/s.
-// POTATO_NO_ASM=1 disables it without a rebuild.
+// V2PP_NO_ASM=1 disables it without a rebuild.
 extern "C" void conv16_asm(const float* X, int64_t L, const float* W, int64_t C,
                            int64_t Ci, int64_t K, int64_t dil, float* acc);
 static bool conv_asm_ok() {
-    static const bool ok = !std::getenv("POTATO_NO_ASM");
+    static const bool ok = !std::getenv("V2PP_NO_ASM");
     return ok;
 }
 #endif
@@ -629,7 +629,7 @@ __attribute__((target("avx2,fma"))) void conv_tile_avx2(
     const float* Xn, int64_t L, const float* wbuf, int64_t C, int64_t Ci, int64_t K, int64_t pad_l,
     int64_t dil, const float* bias, float* Yn, int64_t Lout, int64_t lt0, int64_t lt_len,
     int64_t o0, int64_t ob) {
-#if defined(POTATO_HAVE_ASM_TILE)
+#if defined(V2PP_HAVE_ASM_TILE)
     if (ob == 4 && (Ci % 2) == 0 && conv_asm_ok()) {
         const int64_t span = (K - 1) * dil + 16;
         const int64_t lt_end = lt0 + lt_len;
@@ -732,7 +732,7 @@ __attribute__((target("avx512f"))) void conv_tile_avx512(
 
 bool conv_tile_has_avx512() {
     static const bool on = [] {
-        if (std::getenv("POTATO_NO_AVX512")) return false;
+        if (std::getenv("V2PP_NO_AVX512")) return false;
         return cpu::features().avx512;
     }();
     return on;
@@ -746,11 +746,11 @@ void conv1d_fast_impl(const float* X, int64_t N, int64_t Ci, int64_t L,
                       const float* w_override, int64_t w_cols_override) {
     const int64_t OB4 = 4;
     // Position-tile width per pool task. 1024 is the long-standing
-    // default; POTATO_PCONV_LT overrides it for tuning (the tile
+    // default; V2PP_PCONV_LT overrides it for tuning (the tile
     // streams its X slice from L2, so the best width is an L2-size
     // question, answered empirically per machine class).
     static const int64_t LT = [] {
-        const char* e = std::getenv("POTATO_PCONV_LT");
+        const char* e = std::getenv("V2PP_PCONV_LT");
         int64_t v = e ? std::atoll(e) : 1024;
         return v >= 64 ? v : 1024;
     }();
@@ -788,10 +788,10 @@ void conv1d_fast_impl(const float* X, int64_t N, int64_t Ci, int64_t L,
     // Block grouping: one task applies GRP consecutive 4-channel
     // blocks to the same position tile, so the X slice (Ci x tile
     // floats) is streamed once per group instead of once per block.
-    // POTATO_PCONV_G tunes the group size (1 = the historical
+    // V2PP_PCONV_G tunes the group size (1 = the historical
     // one-block task); the dynamic fetch is unchanged.
     static const int64_t GRP = [] {
-        const char* e = std::getenv("POTATO_PCONV_G");
+        const char* e = std::getenv("V2PP_PCONV_G");
         int64_t v = e ? std::atoll(e) : 1;
         return v >= 1 ? v : 1;
     }();
@@ -928,8 +928,8 @@ void conv_transpose1d_fast(const float* X, int64_t N, int64_t Ci, int64_t L,
 }
 
 // Gather over a packed table (axis 0): out[..., :] = dequant(table[idx]).
-// Body moved verbatim from vits_packed.h (ORT-free phase 2) so the free
-// engine links the same definition as the ORT custom op.
+// Body moved verbatim from vits_packed.h (native phase 2) so the
+// native engine links the same definition as the ORT custom op.
 void gather_packed(const uint8_t* pk, const float* sc, const uint8_t* ze, int mode,
                    int64_t rows, int64_t cols, const int64_t* idx, int64_t nidx, float* Y) {
     (void)rows;

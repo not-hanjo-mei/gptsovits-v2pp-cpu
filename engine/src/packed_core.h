@@ -2,7 +2,7 @@
 //
 // The two GPT decoder graphs (first stage + stage) load their packed W4/W8
 // weight buffers through a WeightPool; a custom ORT op
-// (potato::PackedMatMul) computes X @ dequant(W) reading the packed bytes
+// (v2pp::PackedMatMul) computes X @ dequant(W) reading the packed bytes
 // directly, so decoder weights are never baked to fp32 at load. Each graph
 // gets its own pool of NAME -> tensor descriptors (the same name may map
 // to different bytes in another graph's pack: the GPTQ W4-plus packs are
@@ -44,10 +44,10 @@
 // NEON tier (aarch64): selected at RUNTIME via cpu::features().neon, per
 // the cpu.h portability contract; the scalar implementations remain the
 // floor and the fallback for shapes the vector path does not cover.
-// POTATO_NO_NEON at compile time forces the scalar path everywhere; it
+// V2PP_NO_NEON at compile time forces the scalar path everywhere; it
 // exists to A/B-validate the vector kernels on the same target build.
 //
-// The GEMV tier specifically is OPT-IN at runtime (POTATO_NEON_GEMV=1):
+// The GEMV tier specifically is OPT-IN at runtime (V2PP_NEON_GEMV=1):
 // measured on the A57 target (kbench, 2026-11-10) the hand-written
 // NEON GEMV is ~24% SLOWER than the scalar path, because clang -O2
 // already autovectorizes the scalar GEMV loop (17 FMLA inside) and the
@@ -55,24 +55,24 @@
 // GEMV until a faster variant exists. The vits conv tile is a
 // different story (its scalar form does NOT autovectorize) and stays
 // default-on; see vits_kernels.cpp.
-#if defined(__aarch64__) && !defined(POTATO_NO_NEON)
-#define POTATO_PACKED_NEON 1
+#if defined(__aarch64__) && !defined(V2PP_NO_NEON)
+#define V2PP_PACKED_NEON 1
 #include <arm_neon.h>
 #else
-#define POTATO_PACKED_NEON 0
+#define V2PP_PACKED_NEON 0
 #endif
 
-#if POTATO_PACKED_NEON
+#if V2PP_PACKED_NEON
 inline bool neon_gemv_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("POTATO_NEON_GEMV");
+        const char* e = std::getenv("V2PP_NEON_GEMV");
         return e && e[0] == '1';
     }();
     return on;
 }
 #endif
 
-// i8 GEMV tier selection, POTATO_GEMV_I8:
+// i8 GEMV tier selection, V2PP_GEMV_I8:
 //   "0": tier OFF everywhere — the round-1 default behavior, kept as
 //        the exact opt-out for the round-2 default below.
 //   unset: the default since round 2, extended by its addendum
@@ -102,7 +102,7 @@ inline bool neon_gemv_enabled() {
 // Returns: -1 unset, 0 off, 1 on, 2 sim.
 inline int gemv_i8_mode() {
     static const int m = [] {
-        const char* e = std::getenv("POTATO_GEMV_I8");
+        const char* e = std::getenv("V2PP_GEMV_I8");
         if (!e || !e[0]) return -1;
         if (e[0] == '0') return 0;
         if (e[0] == 's') return 2;
@@ -111,12 +111,12 @@ inline int gemv_i8_mode() {
     return m;
 }
 
-// Diagnostic split, POTATO_GEMV_I8_ONLY=a|b: restrict the tier to one
+// Diagnostic split, V2PP_GEMV_I8_ONLY=a|b: restrict the tier to one
 // GEMV mode. Exists to attribute the tier's numeric cost per mode in
 // gate runs; unset (both modes) is the only production setting.
 inline int gemv_i8_only() {
     static const int m = [] {
-        const char* e = std::getenv("POTATO_GEMV_I8_ONLY");
+        const char* e = std::getenv("V2PP_GEMV_I8_ONLY");
         if (!e || !e[0]) return 0;
         if (e[0] == 'a') return 1;
         if (e[0] == 'b') return 2;
@@ -136,11 +136,11 @@ namespace packed {
 // with no futex round-trip; on a contended box that round-trip was
 // measured at 10-50 us against ~3-5 us of math for a small GEMV.
 // Scheduling only: chunk partitioning is unchanged, so results are
-// bit-identical for any spin budget. POTATO_POOL_SPIN sets the spin
+// bit-identical for any spin budget. V2PP_POOL_SPIN sets the spin
 // iterations (default 5000); 0 restores the pure condvar pool.
 inline int pool_spin_iters() {
     static const int v = [] {
-        const char* e = std::getenv("POTATO_POOL_SPIN");
+        const char* e = std::getenv("V2PP_POOL_SPIN");
         if (e && *e) {
             long x = std::atol(e);
             if (x >= 0) return (int)x;
@@ -261,14 +261,14 @@ inline void set_kernel_threads(int n) { kernel_pool().init(n); }
 // calling thread; chunk partitioning assigns each output element to
 // exactly one chunk with the same inner order, so results are
 // bit-identical either way. Threshold in MACs, tunable via
-// POTATO_POOL_MIN_MAC. Default 2^19 from an interleaved A/B on the
+// V2PP_POOL_MIN_MAC. Default 2^19 from an interleaved A/B on the
 // EPYC box (2026-11-26): decode medians 1,400 ms at 2^19 vs
 // 1,530 at 2^18 and 1,841 at 2^20 (k_matmul's older gate) — the
 // smallest GEMVs stop paying the barrier, mid-size ones keep the
 // threads.
 inline int64_t pool_min_mac() {
     static const int64_t v = [] {
-        const char* e = std::getenv("POTATO_POOL_MIN_MAC");
+        const char* e = std::getenv("V2PP_POOL_MIN_MAC");
         if (e && *e) {
             long long x = std::atoll(e);
             if (x > 0) return (int64_t)x;
@@ -387,7 +387,7 @@ inline void gemv_b_i8_prelude(const float* X, int64_t ng, float* sumx, float* sx
 }
 
 // ---------------- NEON kernels (aarch64, ARMv8.0 baseline) ----------------
-#if POTATO_PACKED_NEON
+#if V2PP_PACKED_NEON
 
 // Expand 16 packed bytes (32 nibbles, high nibble first) into 8
 // float32x4_t in element order. The shift/and split produces separate
@@ -729,12 +729,12 @@ inline void gemv_b_w4_i8_neon(const float* X, int64_t K, int64_t D,
         });
     });
 }
-#endif  // POTATO_PACKED_NEON
+#endif  // V2PP_PACKED_NEON
 
 // ---------------- i8 GEMV tier: portable executors ----------------
 // These are the tier's semantic definition: same shared preludes, same
 // fp32 epilogue expressions, exact integer accumulation. They run
-// under POTATO_GEMV_I8=sim on any arch and are bit-equal to the NEON
+// under V2PP_GEMV_I8=sim on any arch and are bit-equal to the NEON
 // executors by construction; they are NOT a production fallback (on
 // SDOT-less silicon the fp32 GEMV below stays the fastest floor).
 // Mode 0 portable, WHOLE-K form (round 1) — gemv_bench A/B only,
@@ -893,7 +893,7 @@ inline void gemv_b_w4_i8_avx2(const float* X, int64_t K, int64_t D,
 inline void gemv_a_w4_i8(const float* X, int64_t K, int64_t D,
                          const uint8_t* pk, const float* sc, const uint8_t* ze,
                          const float* bias, float* Y) {
-#if POTATO_PACKED_NEON
+#if V2PP_PACKED_NEON
     if (gemv_i8_mode() != 2 && cpu::features().sdot) {
         gemv_a_w4_i8_neon(X, K, D, pk, sc, ze, bias, Y);
         return;
@@ -905,7 +905,7 @@ inline void gemv_a_w4_i8(const float* X, int64_t K, int64_t D,
 inline void gemv_b_w4_i8(const float* X, int64_t K, int64_t D,
                          const uint8_t* pk, const float* sc, const uint8_t* ze,
                          const float* bias, float* Y) {
-#if POTATO_PACKED_NEON
+#if V2PP_PACKED_NEON
     if (gemv_i8_mode() != 2 && cpu::features().sdot) {
         gemv_b_w4_i8_neon(X, K, D, pk, sc, ze, bias, Y);
         return;
@@ -922,7 +922,7 @@ inline void gemv_b_w4_i8(const float* X, int64_t K, int64_t D,
 
 // Whether SDOT silicon is available for the NEON executor.
 inline bool gemv_i8_have_sdot() {
-#if POTATO_PACKED_NEON
+#if V2PP_PACKED_NEON
     return cpu::features().sdot;
 #else
     return false;
@@ -930,7 +930,7 @@ inline bool gemv_i8_have_sdot() {
 }
 
 // Per-mode tier enable: which = 0 for mode A (gemv_a_w4), 1 for
-// mode B (the gemm_b_w4 M == 1 path). POTATO_GEMV_I8_ONLY can only
+// mode B (the gemm_b_w4 M == 1 path). V2PP_GEMV_I8_ONLY can only
 // restrict further (turn a mode off), never enable one.
 //   env "0":   both off (round-1 default; the opt-out).
 //   env "sim": both on, portable executor, any arch (gate runs).
@@ -994,7 +994,7 @@ inline void gemv_a_w4_scalar(const float* X, int64_t K, int64_t D,
 // switch as the conv tile tier).
 inline bool gemv_avx512_ok() {
     static const bool on = [] {
-        if (std::getenv("POTATO_NO_AVX512")) return false;
+        if (std::getenv("V2PP_NO_AVX512")) return false;
         return cpu::features().avx512;
     }();
     return on;
@@ -1097,7 +1097,7 @@ inline void gemv_b_w4_avx2(const float* X, int64_t K, int64_t D,
 // Dispatch: the i8 tier first when enabled for mode A (see
 // gemv_i8_enabled_for) and the shape is a whole number of 64-wide
 // groups; then the NEON tier only when explicitly enabled
-// (POTATO_NEON_GEMV=1, see the note at POTATO_PACKED_NEON); then the
+// (V2PP_NEON_GEMV=1, see the note at V2PP_PACKED_NEON); then the
 // AVX2 tier where the CPU reports it; the scalar floor otherwise.
 inline void gemv_a_w4(const float* X, int64_t K, int64_t D,
                       const uint8_t* pk, const float* sc, const uint8_t* ze,
@@ -1110,7 +1110,7 @@ inline void gemv_a_w4(const float* X, int64_t K, int64_t D,
         gemv_a_w4_avx2(X, K, D, pk, sc, ze, bias, Y);
         return;
     }
-#if POTATO_PACKED_NEON
+#if V2PP_PACKED_NEON
     if (neon_gemv_enabled() && cpu::features().neon && D >= 64 && D % 64 == 0) {
         gemv_a_w4_neon(X, K, D, pk, sc, ze, bias, Y);
         return;
@@ -1190,14 +1190,14 @@ inline void gemm_b_w4(const float* X, int64_t M, int64_t K, int64_t D,
     // Decode steps are M == 1: take the i8 GEMV when its tier is
     // enabled for mode B (see gemv_i8_enabled_for), else the fused
     // NEON GEMV when that tier is explicitly enabled
-    // (POTATO_NEON_GEMV=1; default off, it measured slower than
+    // (V2PP_NEON_GEMV=1; default off, it measured slower than
     // scalar on A57). Prefill (M > 1) keeps the block path below on
     // every arch.
     if (M == 1 && K >= 64 && gemv_i8_enabled_for(1)) {
         gemv_b_w4_i8(X, K, D, pk, sc, ze, bias, Y);
         return;
     }
-#if POTATO_PACKED_NEON
+#if V2PP_PACKED_NEON
     if (M == 1 && K >= 64 && neon_gemv_enabled() && cpu::features().neon) {
         gemv_b_w4_neon(X, K, D, pk, sc, ze, bias, Y);
         return;

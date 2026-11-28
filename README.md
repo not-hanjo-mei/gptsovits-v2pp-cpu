@@ -66,7 +66,7 @@ ports match their upstream oracles exactly on their test corpora
 Build:
 
 ```sh
-cmake -S engine -B build -DPOTATO_FREE_ONLY=ON
+cmake -S engine -B build
 cmake --build build -j 4        # produces build/tts_host
 ```
 
@@ -83,7 +83,7 @@ v2ProPlus `.ckpt`/`.pth` pair and convert it with the scripts in
 Run:
 
 ```sh
-build/tts_host --root /path/to/root --engine free --outdir out
+build/tts_host --root /path/to/root --outdir out
 ```
 
 The host speaks JSON lines on stdin/stdout: one request per line,

@@ -1,7 +1,7 @@
-// Teacher-forcing validation for the ORT-free engine (free_engine),
+// Teacher-forcing validation for the native engine (native_engine),
 // replicating tf_check.cpp's protocol exactly (see that file's header):
 // same inputs, same seeding, same overwrite rule, same dump/ref format.
-// The GPT encoder, first-stage and stage graphs all run on free_engine
+// The GPT encoder, first-stage and stage graphs all run on native_engine
 // Plans; no onnxruntime session exists in this process (ldd shows no
 // libonnxruntime). Modes mirror tf_check: baked = wo_graphs fp32 graphs
 // compiled by the same engine (linear steps bind fp32 constant tensors),
@@ -20,8 +20,8 @@
 #include <map>
 #include <vector>
 
-#include "free_engine.h"
-#include "free_pool.h"
+#include "native_engine.h"
+#include "native_pool.h"
 #include "json_min.h"
 #include "npz.h"
 #include "packed_core.h"
@@ -38,10 +38,10 @@ static long rss_kb() {
     return -1;
 }
 
-// FreePool lives in free_pool.h (shared with the host + vits_check_free).
+// NativePool lives in native_pool.h (shared with the host + vits_check_free).
 
-static freeeng::Tensor npy_tensor(const NpyTensor& t) {
-    freeeng::Tensor ft;
+static nativeeng::Tensor npy_tensor(const NpyTensor& t) {
+    nativeeng::Tensor ft;
     ft.data = t.data.data();
     ft.shape = t.shape;
     if (t.descr == "<f4") ft.dtype = 1;
@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
         auto compile = [&](const std::string& path, const std::string& label) {
             auto t0 = Clk::now();
             onnxm::Graph g = onnxm::load_model(path);
-            auto plan = freeeng::Plan::compile(g, label, fp16_weights && mode == "fp32");
+            auto plan = nativeeng::Plan::compile(g, label, fp16_weights && mode == "fp32");
             auto ms = std::chrono::duration<double, std::milli>(Clk::now() - t0).count();
             std::cerr << "[compile] " << label << ": " << plan->step_count() << " steps in " << (long)ms << " ms\n";
             return plan;
@@ -91,9 +91,9 @@ int main(int argc, char** argv) {
 
         auto enc = compile(mode == "fp32" ? root + "/work/fp32_full/t2s_encoder_fp32.onnx"
                                           : root + "/work/wo_graphs/w4/t2s_encoder_fp32.onnx", "encoder");
-        std::shared_ptr<freeeng::Plan> first, stageA, stageB;
+        std::shared_ptr<nativeeng::Plan> first, stageA, stageB;
         auto blob_store = std::make_shared<packed::BlobStore>();
-        FreePool pool_f(blob_store), pool_s(blob_store);
+        NativePool pool_f(blob_store), pool_s(blob_store);
         if (mode == "baked") {
             first = compile(root + "/work/wo_graphs/w4/t2s_first_stage_decoder_fp32.onnx", "first");
             stageA = compile(root + "/work/wo_graphs/w4/t2s_stage_decoder_fp32.onnx", "stageA");
@@ -139,10 +139,10 @@ int main(int argc, char** argv) {
                 for (auto& v : traj_j->arr) traj.push_back((int64_t)v.as_num());
 
                 auto t_row0 = Clk::now();
-                std::map<std::string, freeeng::Tensor> state;
+                std::map<std::string, nativeeng::Tensor> state;
                 int64_t plen = 0;
                 {
-                    std::map<std::string, freeeng::Tensor> ein;
+                    std::map<std::string, nativeeng::Tensor> ein;
                     ein["ref_seq"] = npy_tensor(z.entries.at(ref + "_ref_seq"));
                     ein["text_seq"] = npy_tensor(z.entries.at("s" + std::to_string(s) + "_text_seq"));
                     ein["ref_bert"] = npy_tensor(z.entries.at(ref + "_ref_bert"));
@@ -150,7 +150,7 @@ int main(int argc, char** argv) {
                     ein["ssl_content"] = npy_tensor(z.entries.at(ref + "_ssl_content"));
                     auto eout = enc->run(ein);
                     plen = eout.at("prompts").shape[1];
-                    std::map<std::string, freeeng::Tensor> fin;
+                    std::map<std::string, nativeeng::Tensor> fin;
                     fin["x"] = eout.at("x");
                     fin["prompts"] = eout.at("prompts");
                     state = first->run(fin);
@@ -171,7 +171,7 @@ int main(int argc, char** argv) {
                 for (size_t t = 0; t + 1 < traj.size(); t++) {
                     auto& plan = useA ? stageA : stageB;
                     useA = !useA;
-                    std::map<std::string, freeeng::Tensor> sin;
+                    std::map<std::string, nativeeng::Tensor> sin;
                     for (auto& name : plan->input_names()) {
                         if (name == "iy") sin[name] = state.at("y");
                         else if (name == "iy_emb") sin[name] = state.at("y_emb");
@@ -220,7 +220,7 @@ int main(int argc, char** argv) {
             std::ofstream f(dump_path, std::ios::binary);
             f.write((const char*)all_logits.data(), all_logits.size() * 4);
         }
-        std::cout << "{\"mode\": \"free-" << mode << "\", \"tf_agree\": " << agree << ", \"tf_total\": " << total
+        std::cout << "{\"mode\": \"native-" << mode << "\", \"tf_agree\": " << agree << ", \"tf_total\": " << total
                   << ", \"tf_rate\": " << (total ? (double)agree / total : 0)
                   << ", \"steps\": " << all_logits.size() / 1025;
         if (maxdiff >= 0) std::cout << ", \"ref_max_logit_diff\": " << maxdiff << ", \"ref_argmax_agree\": " << ref_argmax_agree;

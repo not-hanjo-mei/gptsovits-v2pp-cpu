@@ -284,7 +284,7 @@ __attribute__((target("avx512f"))) float w4b_dot64_512(const uint8_t* prow, floa
 #endif
 
 namespace {
-// Elementwise op codes, mirroring free_engine's BinOp / UnOp order.
+// Elementwise op codes, mirroring native_engine's BinOp / UnOp order.
 enum { EB_ADD, EB_SUB, EB_MUL, EB_DIV, EB_POW, EB_MAX, EB_LESS, EB_GREATER, EB_EQUAL, EB_OR, EB_AND };
 enum { EU_NEG, EU_SQRT, EU_SIN, EU_COS, EU_EXP, EU_TANH, EU_SIGMOID, EU_RELU, EU_ABS, EU_LEAKY };
 

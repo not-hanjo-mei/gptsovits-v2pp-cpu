@@ -13,7 +13,7 @@
 // With lang "en" the text side is the English G2P port
 // (eng_g2p.h) and ref_bert is zeros, exactly as Genie's
 // get_phones_and_bert('english') does; the audio side is
-// unchanged. All four model stages run on the free engine;
+// unchanged. All four model stages run on the native engine;
 // each output is copied out of the plan arena immediately.
 // Extraction is once per new reference, so stage speed is
 // secondary.
@@ -40,7 +40,7 @@
 
 #include "chn_g2p.h"
 #include "eng_g2p.h"
-#include "free_engine.h"
+#include "native_engine.h"
 #include "npz.h"  // rd16/rd32 for rpk.h
 #include "resample.h"
 #include "rpk.h"
@@ -104,7 +104,7 @@ class RefExtractor {
         std::vector<int64_t> ids, mask;
         tok_.encode(proc.clean, ids, mask);
         std::vector<int64_t> repeats(proc.word2ph.begin(), proc.word2ph.end());
-        std::map<std::string, freeeng::Tensor> in;
+        std::map<std::string, nativeeng::Tensor> in;
         in.emplace("input_ids", mk_i64(ids, {1, (int64_t)ids.size()}));
         in.emplace("attention_mask", mk_i64(mask, {1, (int64_t)mask.size()}));
         in.emplace("repeats", mk_i64(repeats, {(int64_t)repeats.size()}));
@@ -178,7 +178,7 @@ class RefExtractor {
         }
         // HuBERT -> ssl_content
         {
-            std::map<std::string, freeeng::Tensor> in;
+            std::map<std::string, nativeeng::Tensor> in;
             in.emplace("input_values", mk_f32(a16, {1, (int64_t)a16.size()}));
             auto outs = hubert_->run(in);
             out["ssl_content"] = copy_f32_rpk(outs.at("last_hidden_state"));
@@ -186,13 +186,13 @@ class RefExtractor {
         }
         // speaker encoder -> prompt encoder -> ge, ge_advanced
         {
-            std::map<std::string, freeeng::Tensor> in;
+            std::map<std::string, nativeeng::Tensor> in;
             in.emplace("waveform", mk_f32(a16, {1, (int64_t)a16.size()}));
             auto outs = sv_->run(in);
             std::vector<int64_t> sv_shape;
             std::vector<float> sv_emb = copy_f32(outs.at("embedding"), sv_shape);
             sv_->release_arena();
-            std::map<std::string, freeeng::Tensor> pin;
+            std::map<std::string, nativeeng::Tensor> pin;
             pin.emplace("ref_audio", mk_f32(a32, {1, (int64_t)a32.size()}));
             pin.emplace("sv_emb", mk_f32(sv_emb, sv_shape));
             auto pouts = pe_->run(pin);
@@ -213,19 +213,19 @@ class RefExtractor {
     }
 
    private:
-    static std::shared_ptr<freeeng::Plan> compile(const std::string& path, const char* label) {
+    static std::shared_ptr<nativeeng::Plan> compile(const std::string& path, const char* label) {
         onnxm::Graph g = onnxm::load_model(path);
-        return freeeng::Plan::compile(g, label);
+        return nativeeng::Plan::compile(g, label);
     }
-    static freeeng::Tensor mk_f32(const std::vector<float>& v, std::vector<int64_t> shape) {
-        freeeng::Tensor t;
+    static nativeeng::Tensor mk_f32(const std::vector<float>& v, std::vector<int64_t> shape) {
+        nativeeng::Tensor t;
         t.dtype = 1;
         t.data = (const uint8_t*)v.data();
         t.shape = std::move(shape);
         return t;
     }
-    static freeeng::Tensor mk_i64(const std::vector<int64_t>& v, std::vector<int64_t> shape) {
-        freeeng::Tensor t;
+    static nativeeng::Tensor mk_i64(const std::vector<int64_t>& v, std::vector<int64_t> shape) {
+        nativeeng::Tensor t;
         t.dtype = 7;
         t.data = (const uint8_t*)v.data();
         t.shape = std::move(shape);
@@ -259,7 +259,7 @@ class RefExtractor {
     }
     // Copy a plan output (f32, or fp16-decoded) into a flat
     // vector, honoring strides for view outputs.
-    static std::vector<float> copy_f32(const freeeng::Tensor& t, std::vector<int64_t>& shape_out) {
+    static std::vector<float> copy_f32(const nativeeng::Tensor& t, std::vector<int64_t>& shape_out) {
         shape_out = t.shape;
         std::vector<float> v;
         v.reserve((size_t)t.numel());
@@ -281,7 +281,7 @@ class RefExtractor {
         }
         return v;
     }
-    static RpkTensor copy_f32_rpk(const freeeng::Tensor& t) {
+    static RpkTensor copy_f32_rpk(const nativeeng::Tensor& t) {
         RpkTensor r;
         r.dtype = 0;
         std::vector<float> v = copy_f32(t, r.shape);
@@ -289,7 +289,7 @@ class RefExtractor {
         return r;
     }
 
-    std::shared_ptr<freeeng::Plan> hubert_, roberta_, sv_, pe_;
+    std::shared_ptr<nativeeng::Plan> hubert_, roberta_, sv_, pe_;
     wptok::WordPieceTokenizer tok_;
     chng2p::ChineseG2P g2p_;
     eng2p::EngG2P eng_;

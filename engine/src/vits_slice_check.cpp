@@ -23,12 +23,12 @@
 #include <vector>
 
 #include "cpu.h"
-#include "free_engine.h"
+#include "native_engine.h"
 #include "npz.h"
 #include "packed_core.h"
 
-static freeeng::Tensor npy_tensor(const NpyTensor& t) {
-    freeeng::Tensor ft;
+static nativeeng::Tensor npy_tensor(const NpyTensor& t) {
+    nativeeng::Tensor ft;
     ft.data = t.data.data();
     ft.shape = t.shape;
     if (t.descr == "<f4") ft.dtype = 1;
@@ -38,7 +38,7 @@ static freeeng::Tensor npy_tensor(const NpyTensor& t) {
     return ft;
 }
 
-static std::vector<float> copy_f32(const freeeng::Tensor& t) {
+static std::vector<float> copy_f32(const nativeeng::Tensor& t) {
     if (t.dtype != 1) throw std::runtime_error("expected f32 tensor");
     const float* p = (const float*)t.data;
     if (t.contiguous()) return std::vector<float>(p, p + t.numel());
@@ -114,14 +114,14 @@ int main(int argc, char** argv) {
         packed::set_kernel_threads(threads);
         Npz npz;
         npz.load(root + "/work/memopt/vits_feed.npz");
-        std::map<std::string, freeeng::Tensor> feed;
+        std::map<std::string, nativeeng::Tensor> feed;
         for (const char* nm : {"text_seq", "pred_semantic", "ge", "ge_advanced"})
             feed.emplace(nm, npy_tensor(npz.entries.at(nm)));
         const int64_t T = feed.at("pred_semantic").shape.back();
 
         auto compile = [&](const std::string& rel, const char* name) {
             onnxm::Graph g = onnxm::load_model(root + rel);
-            return freeeng::Plan::compile(g, name);
+            return nativeeng::Plan::compile(g, name);
         };
         auto full_plan = compile("/work/fp32_full/vits_fp32_noiseless.onnx", "vits-full");
         auto front_plan = compile("/work/fp32_full/vits_front_noiseless.onnx", "vits-front");
@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
         std::vector<float> full = copy_f32(full_out.at("audio"));
         full_plan->release_arena();
         auto front_out = front_plan->run(feed);
-        const freeeng::Tensor& zt = front_out.at(ZN);
+        const nativeeng::Tensor& zt = front_out.at(ZN);
         std::vector<int64_t> zshape = zt.shape;
         std::vector<float> z = copy_f32(zt);
         front_plan->release_arena();
@@ -151,8 +151,8 @@ int main(int argc, char** argv) {
             for (int64_t c = 0; c < C; c++)
                 std::copy(z.begin() + (size_t)c * F + a, z.begin() + (size_t)c * F + b,
                           zslice.begin() + (size_t)c * (b - a));
-            std::map<std::string, freeeng::Tensor> df;
-            freeeng::Tensor zv;
+            std::map<std::string, nativeeng::Tensor> df;
+            nativeeng::Tensor zv;
             zv.dtype = 1;
             zv.data = (const uint8_t*)zslice.data();
             zv.shape = {1, C, b - a};
@@ -201,8 +201,8 @@ int main(int argc, char** argv) {
             // coupling is content-global; if only length matters,
             // the padded run matches the full run's early frames.
             auto run_zvec = [&](const std::vector<float>& zv, int64_t frames) {
-                std::map<std::string, freeeng::Tensor> df;
-                freeeng::Tensor t;
+                std::map<std::string, nativeeng::Tensor> df;
+                nativeeng::Tensor t;
                 t.dtype = 1;
                 t.data = (const uint8_t*)zv.data();
                 t.shape = {1, C, frames};

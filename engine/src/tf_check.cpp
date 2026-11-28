@@ -8,7 +8,7 @@
 //   baked  -- stage-1 baked W4 graphs in work/wo_graphs/w4 (positional I/O,
 //             the same files greedy.py used; baseline 299/361 = 82.83%).
 //   packed -- first/stage graphs from host/packed_graphs with the shared
-//             packed weight pool + potato::PackedMatMul (name-bound I/O).
+//             packed weight pool + v2pp::PackedMatMul (name-bound I/O).
 // --dump writes every step's logits row (f32, 1025 floats/step, in
 // ref/sentence/step order) for cross-build comparison; --ref reads one back
 // and reports max |diff| and argmax agreement against it.

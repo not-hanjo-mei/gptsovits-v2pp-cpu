@@ -86,7 +86,7 @@ bit-exact against the one-shot result.
 
 ## Packaging
 
-`tools/make_release.sh` builds the free-only host and packs a
+`tools/make_release.sh` builds the host and packs a
 tarball with the binary, the full source tree, and checksums.
 Only the AVX2 kernel file carries `-mavx2`/`-mfma` flags and
 there is no `-march=native` anywhere, so the binary runs on

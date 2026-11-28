@@ -1,6 +1,6 @@
 // Per-graph packed descriptors over a shared content-addressed store
-// for the ORT-free engine (mirrors packed::WeightPool::load, but hands
-// out raw pointers for the free engine's PackedLookup instead of
+// for the native engine (mirrors packed::WeightPool::load, but hands
+// out raw pointers for the native engine's PackedLookup instead of
 // Ort::Value views). Extracted from tf_check_free.cpp in phase 2 so the
 // host and the vits validation tool bind vits pools the same way.
 #pragma once
@@ -9,12 +9,12 @@
 #include <memory>
 #include <string>
 
-#include "free_engine.h"
+#include "native_engine.h"
 #include "json_min.h"
 #include "npz.h"
 #include "packed_core.h"
 
-struct FreePool {
+struct NativePool {
     struct Desc {
         const uint8_t* pk = nullptr;
         const float* sc = nullptr;
@@ -24,7 +24,7 @@ struct FreePool {
     std::map<std::string, Desc> descs;
     std::map<std::string, bool> filter;
     size_t entries = 0, logical = 0;
-    explicit FreePool(std::shared_ptr<packed::BlobStore> s) : store(std::move(s)) {}
+    explicit NativePool(std::shared_ptr<packed::BlobStore> s) : store(std::move(s)) {}
     void load(const std::string& root, const Json& manifest, const std::string& scheme,
               const std::string& section) {
         const Json* secnode = manifest.find(section.c_str())->find(scheme.c_str());
@@ -49,8 +49,8 @@ struct FreePool {
             entries++;
         }
     }
-    freeeng::PackedLookup lookup() {
-        return [this](const std::string& base, freeeng::PackedBinding& out) {
+    nativeeng::PackedLookup lookup() {
+        return [this](const std::string& base, nativeeng::PackedBinding& out) {
             auto it = descs.find(base);
             if (it == descs.end()) return false;
             out.pk = it->second.pk;

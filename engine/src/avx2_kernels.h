@@ -72,7 +72,7 @@ __attribute__((target("avx512f"))) float w4b_dot64_512(const uint8_t* prow, floa
 #endif
 
 // Elementwise f32 kernels over contiguous ranges. op codes mirror
-// free_engine's enum orderings (BinOp: ADD SUB MUL DIV POW MAXIMUM
+// native_engine's enum orderings (BinOp: ADD SUB MUL DIV POW MAXIMUM
 // LESS GREATER EQUAL OR AND; UnOp: NEG SQRT SIN COS EXP TANH
 // SIGMOID RELU ABS LEAKY). Only ops whose vector form is exactly
 // the IEEE scalar result are handled (ADD/SUB/MUL/DIV and the
