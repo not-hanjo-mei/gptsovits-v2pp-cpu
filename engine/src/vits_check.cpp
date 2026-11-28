@@ -1,19 +1,14 @@
-// vits_check: numeric validation for the packed-residency vits path
-// (Stage 3 S10 step 2).
+// vits_check: numeric validation for the native engine's vits
+// path. Feed is work/memopt/vits_feed.npz, probe graphs are the
+// noiseless variants, and the final audio is compared against
+// work/memopt/vits_fz.npy (stage-1 denoise). No onnxruntime
+// session exists in this process (ldd shows no libonnxruntime).
 //
-// Runs the deterministic stage-1 eval feed (work/memopt/vits_feed.npz:
-// neutral1 text, fp32-GPT tokens, prompt ge/ge_advanced) through two
-// noiseless probe graphs built by make_packed_vits.py --probes:
-//   * baked E graph  (weights restored to fp32 at load; the shipping
-//     behaviour before this step)
-//   * packed graph   (v2pp::PackedConv / PackedConvTranspose /
-//     PackedGather over the E pack bytes)
-// and compares EVERY rewritten node's output between them (max abs err +
-// correlation per tensor), plus the final audio of both against the fp32
-// reference under the stage-1 denoise口径 (work/memopt/vits_fz.npy,
-// produced from work/vits_noiseless.onnx). The E-pack baked baseline
-// under this口径 is corr 0.9599 / relRMS 0.2933; the packed path must not
-// fall below it.
+// Comparisons reported:
+//   * packed  vs baked E   (per-layer, all probe outputs)
+//   * final audio of both paths vs the fp32 reference; the E-pack
+//     baseline under this protocol is corr 0.9599 / relRMS 0.2933
+//     and the packed path must not fall below it.
 
 #include <algorithm>
 #include <chrono>
@@ -27,17 +22,22 @@
 #include <vector>
 
 #include "cpu.h"
+#include "native_engine.h"
+#include "native_pool.h"
 #include "json_min.h"
 #include "npz.h"
-#include "packed.h"
-#include "vits_packed.h"
+#include "packed_core.h"
 
-static std::string read_file(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot open " + path);
+static std::string read_text(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) throw std::runtime_error("cannot open: " + path);
     return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
-
+static std::vector<uint8_t> read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot open: " + path);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
 static long rss_kb() {
     std::ifstream f("/proc/self/status");
     std::string line;
@@ -49,12 +49,10 @@ static long rss_kb() {
 // Minimal .npy reader (float32, C order) for the fp32 reference audio.
 static std::vector<float> read_npy_f32(const std::string& path) {
     auto bytes = read_file(path);
-    if (bytes.size() < 10 || bytes.compare(0, 6, "\x93NUMPY") != 0)
+    if (bytes.size() < 10 || memcmp(bytes.data(), "\x93NUMPY", 6) != 0)
         throw std::runtime_error("bad npy " + path);
-    uint16_t hlen = (uint8_t)bytes[8] | ((uint16_t)(uint8_t)bytes[9] << 8);
+    uint16_t hlen = (uint16_t)bytes[8] | ((uint16_t)bytes[9] << 8);
     size_t off = 10 + hlen;
-    if (bytes.find("'descr': '<f4'") > hlen + 10 && bytes.find("<f4") == std::string::npos)
-        throw std::runtime_error("npy not <f4: " + path);
     size_t nbytes = bytes.size() - off;
     std::vector<float> out(nbytes / 4);
     memcpy(out.data(), bytes.data() + off, nbytes - nbytes % 4);
@@ -82,196 +80,206 @@ static Stats compare(const float* a, const float* b, size_t n) {
     return s;
 }
 
-// Dump format shared with vits_check_free (--dump <prefix> writes
-// <prefix>_baked.bin / <prefix>_packed.bin): per tensor a record of
-// u32 name_len, name bytes, u64 numel, f32 data (shapes are not kept
-// by vits_check's in-memory maps; element counts identify tensors).
-static void dump_map(const std::map<std::string, std::vector<float>>& m, const std::string& path) {
-    std::ofstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot write dump " + path);
-    for (auto& kv : m) {
-        uint32_t nl = (uint32_t)kv.first.size();
-        f.write((const char*)&nl, 4);
-        f.write(kv.first.data(), nl);
-        uint64_t n = kv.second.size();
-        f.write((const char*)&n, 8);
-        f.write((const char*)kv.second.data(), (std::streamsize)(n * 4));
-    }
+static nativeeng::Tensor npy_tensor(const NpyTensor& t) {
+    nativeeng::Tensor ft;
+    ft.data = t.data.data();
+    ft.shape = t.shape;
+    if (t.descr == "<f4") ft.dtype = 1;
+    else if (t.descr == "<i8") ft.dtype = 7;
+    else if (t.descr == "<i4") ft.dtype = 6;
+    else throw std::runtime_error("npz: unexpected descr " + t.descr);
+    return ft;
+}
+
+using Clk = std::chrono::steady_clock;
+static double ms_since(Clk::time_point t0) {
+    return std::chrono::duration<double, std::milli>(Clk::now() - t0).count();
 }
 
 int main(int argc, char** argv) {
-    std::string root = ".";
+    std::string root;  // --root is required (no baked-in default)
     int threads = 4;
-    int ort_threads = -1;
+    std::string fp32_graph, dump_audio;
     bool skip_baked = false;
-    std::string dump_prefix;
+    bool fp32 = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--root") root = argv[++i];
         else if (a == "--threads") threads = std::atoi(argv[++i]);
-        else if (a == "--ort-threads") ort_threads = std::atoi(argv[++i]);
         else if (a == "--skip-baked") skip_baked = true;
-        else if (a == "--dump") dump_prefix = argv[++i];
+        else if (a == "--fp32") fp32 = true;
+        else if (a == "--graph") fp32_graph = argv[++i];
+        else if (a == "--dump-audio") dump_audio = argv[++i];
         else { std::cerr << "unknown arg " << a << "\n"; return 2; }
     }
-    if (ort_threads < 0) ort_threads = threads;
-    // The packed session defaults to ONE ORT intra-op thread: its heavy
-    // ops are the packed kernels, which run on the kernel pool; ORT's own
-    // spinning intra-op threads otherwise oversubscribe the cores and
-    // roughly double the packed run time (measured S10).
     cpu::log_features("vits_check");
-    std::cerr << "[vits_check] kernel tier: "
-              << (packed::active_tier() == packed::KernelTier::Scalar ? "scalar"
-                  : packed::active_tier() == packed::KernelTier::Avx2 ? "avx2"
-                  : packed::active_tier() == packed::KernelTier::Neon ? "neon" : "sdot")
-              << " (implementations registered this build: scalar)\n";
     try {
         packed::set_kernel_threads(threads);
-        Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "vits-check");
-        Ort::SessionOptions so;
-        so.SetIntraOpNumThreads(ort_threads);
-        so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
-        auto domain = packed::make_domain_full();
-        so.Add(domain);
-        const char* prof_prefix = std::getenv("VITS_PROFILE");
-        if (prof_prefix) so.EnableProfiling(prof_prefix);
 
         // ---- feed
         Npz npz;
         npz.load(root + "/work/memopt/vits_feed.npz");
-        Ort::MemoryInfo mem = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        auto make_feed = [&]() {
-            std::map<std::string, Ort::Value> feed;
-            for (const char* nm : {"text_seq", "pred_semantic", "ge", "ge_advanced"}) {
-                const NpyTensor& t = npz.entries.at(nm);
-                if (t.descr == "<i8")
-                    feed.emplace(nm, Ort::Value::CreateTensor<int64_t>(mem, (int64_t*)t.data.data(),
-                                                                       t.numel(),
-                                                                       t.shape.data(), t.shape.size()));
-                else
-                    feed.emplace(nm, Ort::Value::CreateTensor<float>(mem, (float*)t.data.data(),
-                                                                     t.numel(),
-                                                                     t.shape.data(), t.shape.size()));
-            }
-            return feed;
-        };
+        std::map<std::string, nativeeng::Tensor> feed;
+        for (const char* nm : {"text_seq", "pred_semantic", "ge", "ge_advanced"})
+            feed.emplace(nm, npy_tensor(npz.entries.at(nm)));
         auto fz = read_npy_f32(root + "/work/memopt/vits_fz.npy");
 
-        // ---- baked E session (plain)
-        std::map<std::string, std::vector<float>> baked_out;
-        if (!skip_baked) {
-        Ort::Session baked(env, (root + "/work/memopt/vits_bakedE_noiseless_probes.onnx").c_str(), so);
-        Ort::AllocatorWithDefaultOptions alloc;
-        auto feed_b = make_feed();
-        auto out_names_b = baked.GetOutputNames();
-        auto in_name_store = baked.GetInputNames();
-        std::vector<const char*> in_names, out_names;
-        std::vector<Ort::Value> in_vals;
-        for (auto& nm : in_name_store) {
-            auto it = feed_b.find(nm);
-            if (it == feed_b.end()) continue;  // initializer listed as input; ORT fills it
-            in_names.push_back(it->first.c_str());
-            in_vals.push_back(std::move(it->second));
-        }
-        for (auto& n : out_names_b) out_names.push_back(n.c_str());
-        auto t0 = std::chrono::steady_clock::now();
-        auto outs_b = baked.Run(Ort::RunOptions{nullptr}, in_names.data(), in_vals.data(),
-                                in_vals.size(), out_names.data(), out_names.size());
-        auto t1 = std::chrono::steady_clock::now();
-        for (size_t i = 0; i < outs_b.size(); i++) {
-            auto info = outs_b[i].GetTensorTypeAndShapeInfo();
-            size_t n = info.GetElementCount();
-            const float* p = outs_b[i].GetTensorData<float>();
-            baked_out[out_names[i]].assign(p, p + n);
-        }
-        std::cerr << "[vits_check] baked E run " << std::chrono::duration<double, std::milli>(t1 - t0).count()
-                  << " ms, " << baked_out.size() << " outputs; rss " << rss_kb() / 1024 << " MB\n";
-        }  // if (!skip_baked)
+        auto run_plan = [&](const std::string& graph_path, nativeeng::Plan* plan,
+                            std::map<std::string, std::vector<float>>& out_map,
+                            double& run_ms) {
+            auto t0 = Clk::now();
+            auto outs = plan->run(feed);
+            run_ms = ms_since(t0);
+            for (auto& kv : outs) {
+                if (kv.second.dtype != 1)
+                    throw std::runtime_error("probe output not f32: " + kv.first);
+                const float* p = (const float*)kv.second.data;
+                // Outputs may be strided views; copy in logical order.
+                if (kv.second.contiguous()) {
+                    out_map[kv.first].assign(p, p + kv.second.numel());
+                } else {
+                    // Walk the tensor through its strides.
+                    std::vector<int64_t> coord(kv.second.shape.size(), 0);
+                    std::vector<float> v;
+                    v.reserve((size_t)kv.second.numel());
+                    for (int64_t i = 0; i < kv.second.numel(); i++) {
+                        int64_t off = 0;
+                        for (size_t d = 0; d < coord.size(); d++) off += coord[d] * kv.second.strides[d];
+                        v.push_back(p[off]);
+                        for (int d = (int)coord.size() - 1; d >= 0; d--) {
+                            if (++coord[d] < kv.second.shape[d]) break;
+                            coord[d] = 0;
+                        }
+                    }
+                    out_map[kv.first] = std::move(v);
+                }
+            }
+        };
 
-        // ---- packed session (pool + named session)
+        // ---- standard-precision gate: raw fp32 graph vs fp32 reference
+        if (fp32) {
+            auto t0 = Clk::now();
+            onnxm::Graph g = onnxm::load_model(fp32_graph.empty()
+                                                   ? root + "/work/fp32_full/vits_fp32.onnx"
+                                                   : fp32_graph);
+            auto plan = nativeeng::Plan::compile(g, "vits-fp32");
+            double t_compile = ms_since(t0);
+            std::map<std::string, std::vector<float>> fp32_out;
+            double run_ms = 0;
+            run_plan("", plan.get(), fp32_out, run_ms);
+            if (!dump_audio.empty()) {
+                auto& au = fp32_out["audio"];
+                FILE* df = fopen(dump_audio.c_str(), "wb");
+                if (!df) throw std::runtime_error("cannot open dump path " + dump_audio);
+                // minimal .npy v1.0 writer (f32, 1-D)
+                std::string hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': (" +
+                                  std::to_string(au.size()) + ",), }";
+                size_t total = 10 + hdr.size() + 1;
+                size_t pad = (64 - total % 64) % 64;
+                hdr.append(pad, ' ');
+                hdr.push_back('\n');
+                char magic[10] = {(char)0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0,
+                                  (char)(hdr.size() & 0xFF), (char)((hdr.size() >> 8) & 0xFF)};
+                fwrite(magic, 1, 10, df);
+                fwrite(hdr.data(), 1, hdr.size(), df);
+                fwrite(au.data(), 4, au.size(), df);
+                fclose(df);
+                std::cerr << "[vits_check] audio dumped to " << dump_audio << "\n";
+            }
+            Stats sf = compare(fp32_out["audio"].data(), fz.data(), fz.size());
+            std::printf("{\"native_fp32_vs_fp32\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
+                        "\"compile_ms\": %.0f, \"run_ms\": %.0f, \"rss_mb\": %ld}\n",
+                        sf.corr, sf.relrms, sf.maxerr, t_compile, run_ms, rss_kb() / 1024);
+            return 0;
+        }
+
+        // ---- packed probes on the native engine
         auto blob_store = std::make_shared<packed::BlobStore>();
-        packed::WeightPool pool_v(blob_store);
-        Json man_h = JsonParser(read_file(root + "/wo-packs/manifest_vits_w4hybrid.json")).parse();
-        Json side = JsonParser(read_file(root + "/host/packed_graphs/vits_wnfold.onnx.json")).parse();
-        std::map<std::string, bool> filter;
-        for (auto& pi : side.find("packed_inputs")->arr) filter[pi.find("tensor")->as_str()] = true;
-        pool_v.set_filter(filter);
-        pool_v.load(root, man_h, "w4hybrid", {"sovits_vits"});
-        std::cerr << "[vits_check] vits pool: entries " << pool_v.entries() << " store unique "
-                  << blob_store->unique_bytes() << " B logical " << pool_v.logical_bytes()
-                  << " B; rss " << rss_kb() / 1024 << " MB\n";
-        Ort::SessionOptions so_p;
-        so_p.SetIntraOpNumThreads(1);
-        so_p.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
-        so_p.Add(domain);
-        if (prof_prefix) so_p.EnableProfiling(prof_prefix);
-        packed::NamedSession packed_s;
-        auto pbytes = read_file(root + "/work/memopt/vits_packed_noiseless_probes.onnx");
-        packed_s.init(env, pbytes.data(), pbytes.size(), so_p);
-        auto feed_p = make_feed();
-        auto t0 = std::chrono::steady_clock::now();
-        auto pouts = packed_s.run(feed_p, &pool_v);
-        auto t1 = std::chrono::steady_clock::now();
-        std::map<std::string, std::vector<float>> packed_out;
-        for (auto& kv : pouts) {
-            auto info = kv.second.GetTensorTypeAndShapeInfo();
-            size_t n = info.GetElementCount();
-            const float* p = kv.second.GetTensorData<float>();
-            packed_out[kv.first].assign(p, p + n);
-        }
-        std::cerr << "[vits_check] packed run " << std::chrono::duration<double, std::milli>(t1 - t0).count()
-                  << " ms, " << packed_out.size() << " outputs; rss " << rss_kb() / 1024 << " MB\n";
-        if (!dump_prefix.empty()) {
-            if (!baked_out.empty()) dump_map(baked_out, dump_prefix + "_baked.bin");
-            dump_map(packed_out, dump_prefix + "_packed.bin");
-            std::cerr << "[vits_check] dumps written to " << dump_prefix << "_*.bin\n";
-        }
-        auto& vs = packed::vc_stats();
-        std::cerr << "[vc_stats] conv calls " << vs.calls << " dequant " << vs.dequant_us / 1000
-                  << " ms, compute " << vs.compute_us / 1000 << " ms, max call " << vs.max_call_us / 1000
-                  << " ms, total " << vs.total_mac / 1000000 << " MMAC, hist(ms) <1:" << vs.hist[0]
-                  << " 1-5:" << vs.hist[1] << " 5-20:" << vs.hist[2] << " 20-50:" << vs.hist[3]
-                  << " 50-200:" << vs.hist[4] << " >200:" << vs.hist[5] << "\n";
+        NativePool pool_v(blob_store);
+        Json man_h = JsonParser(read_text(root + "/wo-packs/manifest_vits_w4hybrid.json")).parse();
+        Json side = JsonParser(read_text(root + "/host/packed_graphs/vits_wnfold.onnx.json")).parse();
+        for (auto& pi : side.find("packed_inputs")->arr) pool_v.filter[pi.find("tensor")->as_str()] = true;
+        pool_v.load(root, man_h, "w4hybrid", "sovits_vits");
+        std::cerr << "[vits_check] vits pool: entries " << pool_v.entries << " store unique "
+                  << blob_store->unique_bytes() << " B logical " << pool_v.logical << " B; rss "
+                  << rss_kb() / 1024 << " MB\n";
 
-        // ---- per-layer comparison over common outputs
-        struct Row { std::string name; Stats st; size_t n; };
-        std::vector<Row> rows;
-        for (auto& kv : baked_out) {
-            auto it = packed_out.find(kv.first);
-            if (it == packed_out.end() || it->second.size() != kv.second.size()) continue;
-            rows.push_back({kv.first, compare(it->second.data(), kv.second.data(), kv.second.size()),
-                            kv.second.size()});
+        std::map<std::string, std::vector<float>> packed_out, baked_out;
+        double t_compile_p, t_compile_b = 0, run_p, run_b = 0;
+        size_t arena_p, arena_b = 0, steps_p, steps_b = 0;
+        {
+            auto t0 = Clk::now();
+            onnxm::Graph g = onnxm::load_model(root + "/work/memopt/vits_packed_noiseless_probes.onnx");
+            auto plan = nativeeng::Plan::compile(g, "vits-packed");
+            t_compile_p = ms_since(t0);
+            plan->set_packed_lookup(pool_v.lookup());
+            run_plan("", plan.get(), packed_out, run_p);
+            arena_p = plan->arena_bytes();
+            steps_p = plan->step_count();
+            std::cerr << "[vits_check] packed: compile " << (long long)t_compile_p << " ms, "
+                      << steps_p << " steps, arena " << arena_p / 1048576.0 << " MB, run "
+                      << (long long)run_p << " ms, " << packed_out.size() << " outputs; rss "
+                      << rss_kb() / 1024 << " MB\n";
         }
-        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.st.maxerr > b.st.maxerr; });
-        double worst_corr = 1;
-        for (auto& r : rows) worst_corr = std::min(worst_corr, r.st.corr);
-        std::printf("{\"layers_compared\": %zu, \"worst_corr\": %.6f, \"worst_maxerr\": %.6g}\n",
-                    rows.size(), worst_corr, rows.empty() ? 0.0 : rows[0].st.maxerr);
-        std::cerr << "[layers] worst 10 by max abs err (packed vs baked E):\n";
-        for (size_t i = 0; i < std::min<size_t>(rows.size(), 10); i++)
-            std::cerr << "  " << rows[i].name << " n=" << rows[i].n << " maxerr=" << rows[i].st.maxerr
-                      << " corr=" << rows[i].st.corr << " relrms=" << rows[i].st.relrms << "\n";
-        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.st.corr < b.st.corr; });
-        std::cerr << "[layers] worst 5 by correlation:\n";
-        for (size_t i = 0; i < std::min<size_t>(rows.size(), 5); i++)
-            std::cerr << "  " << rows[i].name << " n=" << rows[i].n << " maxerr=" << rows[i].st.maxerr
-                      << " corr=" << rows[i].st.corr << " relrms=" << rows[i].st.relrms << "\n";
 
+        // ---- baked E probes on the native engine
+        if (!skip_baked) {
+            auto t0 = Clk::now();
+            onnxm::Graph g = onnxm::load_model(root + "/work/memopt/vits_bakedE_noiseless_probes.onnx");
+            auto plan = nativeeng::Plan::compile(g, "vits-baked");
+            t_compile_b = ms_since(t0);
+            run_plan("", plan.get(), baked_out, run_b);
+            arena_b = plan->arena_bytes();
+            steps_b = plan->step_count();
+            std::cerr << "[vits_check] baked: compile " << (long long)t_compile_b << " ms, "
+                      << steps_b << " steps, arena " << arena_b / 1048576.0 << " MB, run "
+                      << (long long)run_b << " ms, " << baked_out.size() << " outputs; rss "
+                      << rss_kb() / 1024 << " MB\n";
+        }
+
+        auto layer_report = [&](const std::map<std::string, std::vector<float>>& A,
+                                const std::map<std::string, std::vector<float>>& B,
+                                const char* an, const char* bn) {
+            struct Row { std::string name; Stats st; size_t n; };
+            std::vector<Row> rows;
+            for (auto& kv : B) {
+                auto it = A.find(kv.first);
+                if (it == A.end() || it->second.size() != kv.second.size()) continue;
+                rows.push_back({kv.first, compare(it->second.data(), kv.second.data(), kv.second.size()),
+                                kv.second.size()});
+            }
+            double worst_corr = 1, worst_err = 0;
+            for (auto& r : rows) {
+                worst_corr = std::min(worst_corr, r.st.corr);
+                worst_err = std::max(worst_err, r.st.maxerr);
+            }
+            std::printf("{\"layers_%s_vs_%s\": {\"compared\": %zu, \"worst_corr\": %.6f, \"worst_maxerr\": %.6g}}\n",
+                        an, bn, rows.size(), worst_corr, worst_err);
+            std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.st.corr < b.st.corr; });
+            std::cerr << "[layers " << an << " vs " << bn << "] worst 5 by correlation:\n";
+            for (size_t i = 0; i < std::min<size_t>(rows.size(), 5); i++)
+                std::cerr << "  " << rows[i].name << " n=" << rows[i].n << " maxerr=" << rows[i].st.maxerr
+                          << " corr=" << rows[i].st.corr << " relrms=" << rows[i].st.relrms << "\n";
+            return worst_corr;
+        };
+
+        if (!skip_baked) layer_report(packed_out, baked_out, "native_packed", "native_baked");
         // ---- final audio vs fp32 reference (stage-1 denoise口径)
         Stats sp = compare(packed_out["audio"].data(), fz.data(), fz.size());
         if (skip_baked) {
-            std::printf("{\"packed_vs_fp32\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
-                        "\"rss_mb\": %ld}\n", sp.corr, sp.relrms, sp.maxerr, rss_kb() / 1024);
+            std::printf("{\"native_packed_vs_fp32\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
+                        "\"compile_ms\": %.0f, \"rss_mb\": %ld}\n",
+                        sp.corr, sp.relrms, sp.maxerr, t_compile_p, rss_kb() / 1024);
             return 0;
         }
         Stats sb = compare(baked_out["audio"].data(), fz.data(), fz.size());
         Stats pp = compare(packed_out["audio"].data(), baked_out["audio"].data(), fz.size());
-        std::printf("{\"baked_vs_fp32\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
-                    "\"packed_vs_fp32\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
-                    "\"packed_vs_baked\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
-                    "\"rss_mb\": %ld}\n",
+        std::printf("{\"native_baked_vs_fp32\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
+                    "\"native_packed_vs_fp32\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
+                    "\"native_packed_vs_native_baked\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
+                    "\"compile_ms\": {\"packed\": %.0f, \"baked\": %.0f}, \"rss_mb\": %ld}\n",
                     sb.corr, sb.relrms, sb.maxerr, sp.corr, sp.relrms, sp.maxerr, pp.corr, pp.relrms,
-                    pp.maxerr, rss_kb() / 1024);
+                    pp.maxerr, t_compile_p, t_compile_b, rss_kb() / 1024);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "vits_check error: " << e.what() << "\n";

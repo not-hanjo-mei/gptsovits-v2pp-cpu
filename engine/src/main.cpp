@@ -647,7 +647,7 @@ int main(int argc, char** argv) {
                 double t_first = 0, t_dec = 0;
                 {
                     // Name-bound protocol on native plans (same as
-                    // tf_check_free): stage state ping-pongs between
+                    // tf_check): stage state ping-pongs between
                     // two Plan instances so the previous step's outputs
                     // feed back as inputs without copies.
                     t0 = Clock::now();
