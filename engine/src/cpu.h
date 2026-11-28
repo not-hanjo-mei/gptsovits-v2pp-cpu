@@ -5,9 +5,11 @@
 //     never from compile-time target assumptions. The scalar
 //     implementation is the floor and is always present; a missing
 //     feature falls back to it automatically.
-//   - x86-64 desktop tier: AVX2 (detected via CPUID + XCR0, i.e. the OS
-//     must have AVX state enabled). AVX-512 is detected for the log
-//     only; no kernel tier may require it.
+//   - x86-64 desktop tier: AVX2 is the baseline; AVX-512 is a bonus
+//     tier. Detection probes the instructions themselves (ruapu,
+//     vendored in ruapu.h): a tier counts as usable only if a probe
+//     instruction executes without faulting, which covers both OS
+//     register-state support and hypervisor CPUID masking.
 //   - aarch64 tiers: NEON is the armv8-a baseline; SDOT (ASIMDDP), fp16
 //     arithmetic (ASIMDHP) and i8mm (HWCAP2) are detected for future
 //     tiers -- on SDOT parts int8 compute stops being a slowdown and
@@ -19,6 +21,10 @@
 
 #include <cstdint>
 #include <cstdio>
+
+#if defined(__x86_64__)
+#include "ruapu.h"
+#endif
 
 #if defined(__aarch64__)
 #include <sys/auxv.h>
@@ -63,26 +69,11 @@ inline const Features& features() {
         r.i8mm = (hw2 & HWCAP2_I8MM) != 0;
 #elif defined(__x86_64__)
         r.arch = "x86-64";
-        unsigned int a = 0, b = 0, c = 0, d = 0;
-        auto cpuid = [](unsigned leaf, unsigned sub, unsigned& a, unsigned& b, unsigned& c, unsigned& d) {
-            __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(sub));
-        };
-        cpuid(1, 0, a, b, c, d);
-        bool osxsave = ((c >> 27) & 1) != 0;
-        bool avx = ((c >> 28) & 1) != 0;
-        r.fma = ((c >> 12) & 1) != 0;
-        r.f16c = ((c >> 29) & 1) != 0;
-        unsigned long long xcr0 = 0;
-        if (osxsave) {
-            unsigned lo = 0, hi = 0;
-            __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-            xcr0 = lo;
-        }
-        bool os_avx = avx && osxsave && ((xcr0 & 0x6) == 0x6);
-        cpuid(7, 0, a, b, c, d);
-        r.avx2 = os_avx && (((b >> 5) & 1) != 0);
-        // AVX-512 additionally needs opmask/ZMM OS state (xcr0 bits 5,6,7).
-        r.avx512 = os_avx && (((b >> 16) & 1) != 0) && ((xcr0 & 0xE6) == 0xE6);
+        ruapu_init();
+        r.avx2 = ruapu_supports("avx2") != 0;
+        r.fma = ruapu_supports("fma") != 0;
+        r.f16c = ruapu_supports("f16c") != 0;
+        r.avx512 = ruapu_supports("avx512f") != 0;
 #endif
         return r;
     }();
