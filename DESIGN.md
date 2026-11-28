@@ -6,11 +6,14 @@ path at a fraction of its memory. No GPU, no Python in the hot
 path, standard weights.
 
 Input is an upstream v2ProPlus pair (`*.ckpt` for GPT, `*.pth`
-for SoVITS). Conversion scripts in `tools/` turn it into the
-engine's runtime layout, offline; converted weights are never
-committed here. Synthesis semantics follow upstream, including
-the sampling controls (temperature, top_k, top_p, seed,
-repetition penalty).
+for SoVITS). The pair is first exported to ONNX graphs with the
+Genie-TTS converter; the script chain in `tools/` then turns the
+fp32 graphs into the engine's runtime layout, offline (see
+`tools/CONVERT.md`); converted weights are never committed here.
+Synthesis semantics follow upstream, including the sampling
+controls (temperature, top_k, top_p, seed). Repetition penalty
+is not a host control: it is baked into the stage graph, whose
+penalized logits the host reads.
 
 The pipeline is upstream's: text frontend (G2P, plus BERT
 features for Chinese), reference encoding (HuBERT semantic
@@ -91,4 +94,25 @@ tarball with the binary, the full source tree, and checksums.
 Only the AVX2 kernel file carries `-mavx2`/`-mfma` flags and
 there is no `-march=native` anywhere, so the binary runs on
 any AVX2 machine. No weights are included; a runtime root is
-still produced by the conversion scripts.
+produced by the conversion chain (see `tools/CONVERT.md`).
+
+## Development tuning
+
+A few environment variables tune kernel scheduling for
+development and benchmarking. They are not part of the
+synthesis interface; the defaults are the shipped settings.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `V2PP_POOL_SPIN` | 5000 | Spin iterations the kernel-pool workers do before parking on the condition variable |
+| `V2PP_POOL_MIN_MAC` | 2^19 | Work size (MACs) below which a packed kernel runs serially instead of paying the pool barrier |
+| `V2PP_PCONV_LT` | 1024 | Position-tile width of the packed convolution (minimum 64) |
+| `V2PP_PCONV_G` | 1 | Consecutive 4-channel blocks one pool task applies to the same position tile |
+| `V2PP_VITS_TILE` | auto | Conv tile choice: `generic` forces the portable tile, `avx2` the fast dispatch |
+
+Three kill switches exist for A/B work: `V2PP_NO_KV` (stateful
+KV cache off), `V2PP_NO_ASM` (hand-written assembly conv core
+off) and `V2PP_NO_AVX512` (AVX-512 tier off). Diagnostics:
+`V2PP_PROFILE` prints per-kind timing tables at exit;
+`V2PP_DEBUG`, `V2PP_MM_DEBUG` and `V2PP_WALK_DEBUG` dump
+compiler and kernel internals.
