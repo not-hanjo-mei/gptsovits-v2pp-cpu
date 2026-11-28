@@ -11,9 +11,11 @@ graphs itself.
 ## Highlights
 
 - **AVX/AVX2 is the product baseline.** An AVX-512 tier exists as a
-  runtime-dispatched bonus on CPUs that have it. Detection is CPUID
-  plus XCR0, so a tier only engages when the OS actually saves the
-  register state it needs.
+  runtime-dispatched bonus on CPUs that have it. Detection probes
+  the instructions themselves ([ruapu](https://github.com/nihui/ruapu)):
+  a tier only engages when a probe instruction actually executes,
+  which covers OS register-state support and hypervisor CPUID
+  masking alike.
 - **Two precision tiers.** Standard fp32 graphs (optional fp16 weight
   storage), and a weight-only 4-bit (W4) tier: ~91 MB of weights,
   ~256 MB resident.
