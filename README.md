@@ -1,64 +1,120 @@
 # gptsovits-v2pp-cpu
 
-CPU-only inference for GPT-SoVITS **v2ProPlus** on x86-64, in native
-C++. No Python in the hot path, no GPU. The baseline target is
-AVX/AVX2; an AVX-512 tier is runtime-dispatched on CPUs that have it.
+CPU-only inference engine for [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS)
+**v2ProPlus**, written in native C++ for x86-64. No Python in the hot
+path, no ONNX Runtime, no GPU: the engine plans and runs the converted
+graphs itself.
 
-Two precision tiers: standard fp32 graphs (with optional fp16 weight
-storage), and a weight-only 4-bit (W4) tier at roughly 91 MB of
-weights and ~256 MB resident.
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/release-v0.0.0-blue)](https://github.com/not-hanjo-mei/gptsovits-v2pp-cpu/releases)
 
-Correctness is gated against reference implementations: GPT
-teacher-forced agreement is 361/361 tokens at fp32 and 299/361 on
-the W4 tier; VITS waveform correlation against the fp32 reference
-is 1.000000 (fp32) and 0.959881 (W4). Design notes are in
-[DESIGN.md](DESIGN.md).
+## Highlights
+
+- **AVX/AVX2 is the product baseline.** An AVX-512 tier exists as a
+  runtime-dispatched bonus on CPUs that have it. Detection is CPUID
+  plus XCR0, so a tier only engages when the OS actually saves the
+  register state it needs.
+- **Two precision tiers.** Standard fp32 graphs (optional fp16 weight
+  storage), and a weight-only 4-bit (W4) tier: ~91 MB of weights,
+  ~256 MB resident.
+- **Small and fast.** On a shared 4-vCPU AMD EPYC box the W4 tier
+  runs at RTF 0.56 with 256 MB RSS, against 0.49 at 5,395 MB for
+  [Genie-TTS](https://github.com/High-Logic/Genie-TTS) and 0.97–0.99
+  at 5,056 MB for upstream PyTorch (details below).
+- **References two ways.** Precomputed reference packs, or runtime
+  extraction from a wav file plus its transcript in the same request.
+- **Streaming output** in chunks of decoded audio, bit-exact against
+  one-shot synthesis at the default chunk context.
+
+## Languages
+
+**Chinese and English**, for both the target text and the reference
+transcript. Both frontends are full ports of the upstream chains:
+Chinese text normalization, segmentation, polyphone handling and
+RoBERTa phone features; English normalization, POS tagging, the CMU
+and name dictionaries, word segmentation for out-of-dictionary words
+and a GRU fallback predictor. Text containing Chinese characters is
+routed through the Chinese frontend as a whole. Other languages are
+not supported; their characters are dropped.
 
 ## Performance
 
-One sentence producing ~3.2 s of audio, seed 42, 4 threads, on a
-shared 4-vCPU AMD EPYC box (run-to-run swing ±10–20%). RTF is wall
-time divided by audio duration; lower is better.
+One English sentence producing ~3.2 s of audio, seed 42, 4 threads,
+shared 4-vCPU AMD EPYC (run-to-run swing ±10–20%). RTF is wall time
+divided by audio duration; lower is better.
 
 | Configuration | RTF | Peak RSS |
-|---|---|---|
+| --- | ---: | ---: |
 | Genie-TTS (ONNX Runtime, fp16) | 0.49 | 5,395 MB |
 | This engine, W4, all dispatch tiers | 0.56 | 256 MB |
 | This engine, W4, AVX2 only | 0.63 | 256 MB |
 | This engine, fp32 | 0.84 | 2,621 MB |
 | Upstream GPT-SoVITS (PyTorch 2.7 CPU) | 0.97–0.99 | 5,056 MB |
 
-## Build and run
+Correctness is gated against the reference implementations: GPT
+teacher-forced token agreement is 361/361 at fp32 and 299/361 on
+the W4 tier; VITS waveform correlation against the fp32 reference
+is 1.000000 (fp32) and 0.959881 (W4). The Chinese and English G2P
+ports match their upstream oracles exactly on their test corpora
+(98/98 and 36/36 texts, every stage). Design notes are in
+[DESIGN.md](DESIGN.md).
+
+## Quick start
+
+Build:
 
 ```sh
 cmake -S engine -B build -DPOTATO_FREE_ONLY=ON
 cmake --build build -j 4        # produces build/tts_host
 ```
 
-`tts_host` reads a root directory holding the converted graph
-packs and speaks JSON lines on stdin/stdout: one request line
-(`{"text": ..., "tag": ..., "seed": ...}`), one result line with
-the output wav path and timings.
+`tts_host` needs a **root directory** holding the converted model
+assets: the graph packs under `wo-packs/` and `host/packed_graphs/`,
+frontend data under `host/data/`, reference packs under
+`host/refpacks/`, and — only for runtime extraction — the assets
+under `host/refextract/` (how to build those is in
+[tools/REFEXTRACT_ASSETS.md](tools/REFEXTRACT_ASSETS.md)). No model
+weights are distributed with this repository; bring your own
+v2ProPlus `.ckpt`/`.pth` pair and convert it with the scripts in
+[`tools/`](tools/).
 
-Reference audio normally runs from precomputed reference packs.
-A request can instead carry `"ref_wav"` and `"ref_text"` and the
-host extracts the reference tensors at runtime, caching them by
-content hash; `"ref_save": true` also writes them as a pack for
-later use as `{"tag": "rt:<hash>"}`. `"ref_lang": "en"` selects
-the English prompt path (default is Chinese). The extraction
-assets live under `host/refextract/` in the root; see
-`tools/REFEXTRACT_ASSETS.md` for how to build them.
+Run:
 
-With `"stream": true`, output comes out in chunks of 25 tokens
-(one JSON line per chunk, audio appended to `reqNNN.pcm`); with
-the default context the result is bit-exact against one-shot
-synthesis.
+```sh
+build/tts_host --root /path/to/root --engine free --outdir out
+```
 
-No model weights are distributed here. Bring your own v2ProPlus
-pair and convert it with the scripts in `tools/`. Inference only;
-no training, no GPU path.
+The host speaks JSON lines on stdin/stdout: one request per line,
+one result line per request with the output wav path and timings.
+
+```json
+{"text": "This is a test.", "tag": "neutral1", "seed": 42}
+```
+
+## Request fields
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `text` | — | Text to synthesize (Chinese or English) |
+| `tag` | `neutral1` | Reference pack to speak with |
+| `seed` | 42 | Sampling seed |
+| `top_k` / `top_p` / `temperature` | 20 / 0.9 / 0.85 | Sampling controls |
+| `greedy` | `false` | Greedy decoding instead of sampling |
+| `stream` | `false` | Emit audio in 25-token chunks (`reqNNN.pcm`) |
+| `ref_wav` + `ref_text` | — | Extract the reference at runtime instead of using `tag` |
+| `ref_lang` | `"zh"` | Prompt language for runtime extraction (`"zh"` or `"en"`) |
+| `ref_save` | `false` | Also save a runtime-extracted reference as a reusable pack |
+| `deess` / `softclip` | `true` | Output-stage de-esser and soft clip toggles |
+
+Runtime-extracted references are cached by content hash. With
+`ref_save`, the pack lands in `host/refpacks/` and later requests
+can use it as `"tag": "rt:<hash>"`.
+
+The output stage is a split-band de-esser (halved strength: slope
+1.0, cap 5 dB) plus an air shelf and a soft clip. It can be bypassed
+per request with `"deess": false`.
 
 ## License
 
-MIT (see `LICENSE`). Model weights are not covered: none are
-distributed here, and any weights you bring keep their own terms.
+[MIT](LICENSE). Model weights are not covered: none are distributed
+here, and any weights you bring keep their own terms.
