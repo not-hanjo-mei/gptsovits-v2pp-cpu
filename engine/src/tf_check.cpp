@@ -1,19 +1,15 @@
-// Teacher-forcing validation (Stage 3), replicating work/greedy.py's
-// protocol exactly:
-//   state = (y full sequence, y_emb, KV) from encoder + first-stage runs;
-//   y[0, plen:] is seeded with the fp32 greedy trajectory's first token, then
-//   each stage call's last-position logits argmax is compared against the
-//   fp32 trajectory's next token and y[0, -1] is overwritten with it.
-// Modes:
-//   baked  -- stage-1 baked W4 graphs in work/wo_graphs/w4 (positional I/O,
-//             the same files greedy.py used; baseline 299/361 = 82.83%).
-//   packed -- first/stage graphs from host/packed_graphs with the shared
-//             packed weight pool + v2pp::PackedMatMul (name-bound I/O).
-// --dump writes every step's logits row (f32, 1025 floats/step, in
-// ref/sentence/step order) for cross-build comparison; --ref reads one back
-// and reports max |diff| and argmax agreement against it.
-#include <onnxruntime_cxx_api.h>
-
+// Teacher-forcing validation for the native engine (native_engine):
+// fixed inputs, fixed seeding, fixed overwrite rule and dump/ref
+// format. The GPT encoder, first-stage and stage graphs all run on
+// native_engine Plans; no onnxruntime session exists in this process
+// (ldd shows no libonnxruntime). Modes: baked = wo_graphs fp32 graphs
+// compiled by the same engine (linear steps bind fp32 constant tensors),
+// packed = packed_graphs + the shared BlobStore weight pools.
+//
+// Stage state ping-pongs between two Plan instances so the previous
+// step's outputs can be fed back as inputs without copies (a Plan's
+// output storage stays valid until that Plan runs again, and by then its
+// outputs have been consumed by the other Plan's run).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -23,9 +19,11 @@
 #include <map>
 #include <vector>
 
+#include "native_engine.h"
+#include "native_pool.h"
 #include "json_min.h"
 #include "npz.h"
-#include "packed.h"
+#include "packed_core.h"
 
 static std::string read_text(const std::string& path) {
     std::ifstream f(path);
@@ -39,56 +37,37 @@ static long rss_kb() {
     return -1;
 }
 
-struct PlainSession {
-    std::unique_ptr<Ort::Session> s;
-    std::vector<std::string> in_names, out_names;
-    std::vector<const char*> in_ptrs, out_ptrs;
-    void init(Ort::Env& env, const std::string& path, int threads) {
-        Ort::SessionOptions opts;
-        opts.SetIntraOpNumThreads(threads);
-        opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        s = std::make_unique<Ort::Session>(env, path.c_str(), opts);
-        Ort::AllocatorWithDefaultOptions alloc;
-        for (size_t i = 0; i < s->GetInputCount(); i++) in_names.push_back(s->GetInputNameAllocated(i, alloc).get());
-        for (size_t i = 0; i < s->GetOutputCount(); i++) out_names.push_back(s->GetOutputNameAllocated(i, alloc).get());
-        for (auto& n : in_names) in_ptrs.push_back(n.c_str());
-        for (auto& n : out_names) out_ptrs.push_back(n.c_str());
-    }
-    std::vector<Ort::Value> run(std::vector<Ort::Value>& in) {
-        return s->Run(Ort::RunOptions{nullptr}, in_ptrs.data(), in.data(), in.size(), out_ptrs.data(), out_names.size());
-    }
-};
+// NativePool lives in native_pool.h (shared with the host + vits_check).
 
-static Ort::Value tensor_from_npy(Ort::AllocatorWithDefaultOptions& alloc, const NpyTensor& t) {
-    if (t.descr == "<f4") {
-        auto v = Ort::Value::CreateTensor<float>(alloc, const_cast<int64_t*>(t.shape.data()), t.shape.size());
-        memcpy(v.GetTensorMutableData<float>(), t.data.data(), t.data.size());
-        return v;
-    }
-    if (t.descr == "<i8") {
-        auto v = Ort::Value::CreateTensor<int64_t>(alloc, const_cast<int64_t*>(t.shape.data()), t.shape.size());
-        memcpy(v.GetTensorMutableData<int64_t>(), t.data.data(), t.data.size());
-        return v;
-    }
-    throw std::runtime_error("npz: unexpected descr " + t.descr);
+static nativeeng::Tensor npy_tensor(const NpyTensor& t) {
+    nativeeng::Tensor ft;
+    ft.data = t.data.data();
+    ft.shape = t.shape;
+    if (t.descr == "<f4") ft.dtype = 1;
+    else if (t.descr == "<i8") ft.dtype = 7;
+    else if (t.descr == "<i4") ft.dtype = 6;
+    else throw std::runtime_error("npz: unexpected descr " + t.descr);
+    return ft;
 }
 
 int main(int argc, char** argv) {
     std::string root;  // --root is required (no baked-in default)
-    std::string mode = "baked", dump_path, ref_path;
+    std::string mode = "packed", dump_path, ref_path;
+    bool fp16_weights = false;
     int threads = 4, max_rows = 6;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() { return std::string(argv[++i]); };
         if (a == "--root") root = next();
         else if (a == "--mode") mode = next();
+        else if (a == "--fp16-weights") fp16_weights = true;
         else if (a == "--threads") threads = std::stoi(next());
         else if (a == "--dump") dump_path = next();
         else if (a == "--ref") ref_path = next();
         else if (a == "--rows") max_rows = std::stoi(next());
         else { std::cerr << "unknown arg: " << a << "\n"; return 2; }
     }
-    if (mode != "baked" && mode != "packed") { std::cerr << "--mode must be baked|packed\n"; return 2; }
+    if (mode != "baked" && mode != "packed" && mode != "fp32") { std::cerr << "--mode must be baked|packed|fp32\n"; return 2; }
 
     try {
         Npz z;
@@ -97,56 +76,57 @@ int main(int argc, char** argv) {
         const Json* fp32_gen = tm.find("fp32_gen");
         const std::vector<std::string> refs = {"neutral1", "caring1"};
 
-        Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "tf-check");
-        Ort::AllocatorWithDefaultOptions alloc;
+        packed::set_kernel_threads(threads);
+        using Clk = std::chrono::steady_clock;
 
-        PlainSession enc;
-        enc.init(env, root + "/work/wo_graphs/w4/t2s_encoder_fp32.onnx", threads);
+        auto compile = [&](const std::string& path, const std::string& label) {
+            auto t0 = Clk::now();
+            onnxm::Graph g = onnxm::load_model(path);
+            auto plan = nativeeng::Plan::compile(g, label, fp16_weights && mode == "fp32");
+            auto ms = std::chrono::duration<double, std::milli>(Clk::now() - t0).count();
+            std::cerr << "[compile] " << label << ": " << plan->step_count() << " steps in " << (long)ms << " ms\n";
+            return plan;
+        };
 
-        // Decoder sessions: two backends behind one step interface.
-        PlainSession first_b, stage_b;
-        packed::NamedSession first_p, stage_p;
+        auto enc = compile(mode == "fp32" ? root + "/work/fp32_full/t2s_encoder_fp32.onnx"
+                                          : root + "/work/wo_graphs/w4/t2s_encoder_fp32.onnx", "encoder");
+        std::shared_ptr<nativeeng::Plan> first, stageA, stageB;
         auto blob_store = std::make_shared<packed::BlobStore>();
-        packed::WeightPool pool_f(blob_store), pool_s(blob_store);  // per-graph descriptors, shared content store
-        Ort::CustomOpDomain domain(nullptr);
+        NativePool pool_f(blob_store), pool_s(blob_store);
         if (mode == "baked") {
-            first_b.init(env, root + "/work/wo_graphs/w4/t2s_first_stage_decoder_fp32.onnx", threads);
-            stage_b.init(env, root + "/work/wo_graphs/w4/t2s_stage_decoder_fp32.onnx", threads);
+            first = compile(root + "/work/wo_graphs/w4/t2s_first_stage_decoder_fp32.onnx", "first");
+            stageA = compile(root + "/work/wo_graphs/w4/t2s_stage_decoder_fp32.onnx", "stageA");
+            stageB = compile(root + "/work/wo_graphs/w4/t2s_stage_decoder_fp32.onnx", "stageB");
+        } else if (mode == "fp32") {
+            first = compile(root + "/work/fp32_full/t2s_first_stage_decoder_fp32.onnx", "first");
+            stageA = compile(root + "/work/fp32_full/t2s_stage_decoder_logits.onnx", "stageA");
+            stageB = compile(root + "/work/fp32_full/t2s_stage_decoder_logits.onnx", "stageB");
         } else {
-            packed::set_kernel_threads(threads);
             Json man = JsonParser(read_text(root + "/wo-packs/manifest.json")).parse();
             std::map<std::string, bool> filter;
             for (auto f : {"t2s_first_stage_decoder_fp32.onnx", "t2s_stage_decoder_fp32.onnx"}) {
                 Json side = JsonParser(read_text(root + "/host/packed_graphs/" + f + ".json")).parse();
                 for (auto& pi : side.find("packed_inputs")->arr) filter[pi.find("tensor")->as_str()] = true;
             }
-            pool_f.set_filter(filter);
-            pool_f.load(root, man, "w4", {"gpt_first"});
-            pool_s.set_filter(filter);
-            pool_s.load(root, man, "w4", {"gpt_stage"});
-            std::cerr << "[pool] first: entries " << pool_f.entries()
-                      << "; stage: entries " << pool_s.entries()
+            pool_f.filter = filter;
+            pool_f.load(root, man, "w4", "gpt_first");
+            pool_s.filter = filter;
+            pool_s.load(root, man, "w4", "gpt_stage");
+            std::cerr << "[pool] first: entries " << pool_f.entries << "; stage: entries " << pool_s.entries
                       << "; store unique " << blob_store->unique_bytes()
-                      << " B; logical " << pool_f.logical_bytes() + pool_s.logical_bytes() << " B\n";
-            domain = packed::make_domain();
-            auto mk = [&](packed::NamedSession& ns, const std::string& file) {
-                Ort::SessionOptions opts;
-                opts.SetIntraOpNumThreads(threads);
-                opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-                opts.Add(domain);
-                std::ifstream f(root + "/host/packed_graphs/" + file, std::ios::binary);
-                std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-                ns.init(env, bytes.data(), bytes.size(), opts);
-            };
-            mk(first_p, "t2s_first_stage_decoder_fp32.onnx");
-            mk(stage_p, "t2s_stage_decoder_fp32.onnx");
+                      << " B; logical " << pool_f.logical + pool_s.logical << " B\n";
+            first = compile(root + "/host/packed_graphs/t2s_first_stage_decoder_fp32.onnx", "first");
+            stageA = compile(root + "/host/packed_graphs/t2s_stage_decoder_fp32.onnx", "stageA");
+            stageB = compile(root + "/host/packed_graphs/t2s_stage_decoder_fp32.onnx", "stageB");
+            first->set_packed_lookup(pool_f.lookup());
+            stageA->set_packed_lookup(pool_s.lookup());
+            stageB->set_packed_lookup(pool_s.lookup());
         }
-        std::cerr << "[load] sessions ready; rss " << rss_kb() / 1024 << " MB\n";
+        std::cerr << "[load] plans ready; rss " << rss_kb() / 1024 << " MB\n";
 
         std::vector<float> all_logits;
         long agree = 0, total = 0;
         std::vector<std::pair<int, int>> rows;
-        using Clk = std::chrono::steady_clock;
 
         int row_idx = 0;
         for (auto& ref : refs) {
@@ -157,48 +137,28 @@ int main(int argc, char** argv) {
                 std::vector<int64_t> traj;
                 for (auto& v : traj_j->arr) traj.push_back((int64_t)v.as_num());
 
-                // ---- initial state: encoder + first stage ----
                 auto t_row0 = Clk::now();
-                Ort::Value y, y_emb;
-                std::vector<Ort::Value> kv;                    // baked: positional
-                std::map<std::string, Ort::Value> state;       // packed: by name
+                std::map<std::string, nativeeng::Tensor> state;
                 int64_t plen = 0;
                 {
-                    std::vector<Ort::Value> ein;
-                    ein.push_back(tensor_from_npy(alloc, z.entries.at(ref + "_ref_seq")));
-                    ein.push_back(tensor_from_npy(alloc, z.entries.at("s" + std::to_string(s) + "_text_seq")));
-                    ein.push_back(tensor_from_npy(alloc, z.entries.at(ref + "_ref_bert")));
-                    ein.push_back(tensor_from_npy(alloc, z.entries.at("s" + std::to_string(s) + "_text_bert")));
-                    ein.push_back(tensor_from_npy(alloc, z.entries.at(ref + "_ssl_content")));
-                    auto eout = enc.run(ein);
-                    plen = eout[1].GetTensorTypeAndShapeInfo().GetShape()[1];
-                    if (mode == "baked") {
-                        std::vector<Ort::Value> fin;
-                        fin.push_back(std::move(eout[0]));
-                        fin.push_back(std::move(eout[1]));
-                        auto fout = first_b.run(fin);
-                        y = std::move(fout[0]);
-                        y_emb = std::move(fout[1]);
-                        for (size_t i = 2; i < fout.size(); i++) kv.push_back(std::move(fout[i]));
-                    } else {
-                        std::map<std::string, Ort::Value> fin;
-                        fin["x"] = std::move(eout[0]);
-                        fin["prompts"] = std::move(eout[1]);
-                        auto fout = first_p.run(fin, &pool_f);
-                        state = std::move(fout);  // y, y_emb, present_* by name
-                    }
+                    std::map<std::string, nativeeng::Tensor> ein;
+                    ein["ref_seq"] = npy_tensor(z.entries.at(ref + "_ref_seq"));
+                    ein["text_seq"] = npy_tensor(z.entries.at("s" + std::to_string(s) + "_text_seq"));
+                    ein["ref_bert"] = npy_tensor(z.entries.at(ref + "_ref_bert"));
+                    ein["text_bert"] = npy_tensor(z.entries.at("s" + std::to_string(s) + "_text_bert"));
+                    ein["ssl_content"] = npy_tensor(z.entries.at(ref + "_ssl_content"));
+                    auto eout = enc->run(ein);
+                    plen = eout.at("prompts").shape[1];
+                    std::map<std::string, nativeeng::Tensor> fin;
+                    fin["x"] = eout.at("x");
+                    fin["prompts"] = eout.at("prompts");
+                    state = first->run(fin);
                 }
                 auto ydata = [&]() -> int64_t* {
-                    if (mode == "baked") return y.GetTensorMutableData<int64_t>();
-                    return state.at("y").GetTensorMutableData<int64_t>();
+                    return (int64_t*)const_cast<uint8_t*>(state.at("y").data);
                 };
-                auto yshape = [&]() -> std::vector<int64_t> {
-                    if (mode == "baked") return y.GetTensorTypeAndShapeInfo().GetShape();
-                    return state.at("y").GetTensorTypeAndShapeInfo().GetShape();
-                };
-                // seed y[0, plen:] = traj[0]
                 {
-                    auto sh = yshape();
+                    auto sh = state.at("y").shape;
                     int64_t* d = ydata();
                     std::cerr << "[first-token] " << key << " model=" << d[sh[1] - 1]
                               << " teacher=" << traj[0] << "\n";
@@ -206,43 +166,27 @@ int main(int argc, char** argv) {
                 }
                 auto t_init = Clk::now();
                 int row_agree = 0;
+                bool useA = true;
                 for (size_t t = 0; t + 1 < traj.size(); t++) {
-                    if (mode == "baked") {
-                        std::vector<Ort::Value> sin;
-                        sin.push_back(std::move(y));
-                        sin.push_back(std::move(y_emb));
-                        for (auto& v : kv) sin.push_back(std::move(v));
-                        kv.clear();
-                        auto sout = stage_b.run(sin);
-                        y = std::move(sout[0]);
-                        y_emb = std::move(sout[1]);
-                        for (size_t i = 3; i + 1 < sout.size(); i++) kv.push_back(std::move(sout[i]));
-                        // logits_penalized: last row of the last output (greedy.py
-                        // reshapes to (-1, 1025) and takes [-1]).
-                        auto& lb = sout.back();
-                        size_t ln = lb.GetTensorTypeAndShapeInfo().GetElementCount();
-                        const float* last = lb.GetTensorData<float>() + (ln - 1025);
-                        all_logits.insert(all_logits.end(), last, last + 1025);
-                    } else {
-                        std::map<std::string, Ort::Value> sin;
-                        sin["iy"] = std::move(state.at("y"));
-                        sin["iy_emb"] = std::move(state.at("y_emb"));
-                        for (auto& [n, v] : state) {
-                            if (n.rfind("present_k_", 0) == 0) sin["past_k_" + n.substr(10)] = std::move(v);
-                            else if (n.rfind("present_v_", 0) == 0) sin["past_v_" + n.substr(10)] = std::move(v);
-                        }
-                        state.clear();
-                        state = stage_p.run(sin, &pool_s);
-                        auto& lb = state.at("logits_penalized");
-                        size_t ln = lb.GetTensorTypeAndShapeInfo().GetElementCount();
-                        const float* last = lb.GetTensorData<float>() + (ln - 1025);
-                        all_logits.insert(all_logits.end(), last, last + 1025);
+                    auto& plan = useA ? stageA : stageB;
+                    useA = !useA;
+                    std::map<std::string, nativeeng::Tensor> sin;
+                    for (auto& name : plan->input_names()) {
+                        if (name == "iy") sin[name] = state.at("y");
+                        else if (name == "iy_emb") sin[name] = state.at("y_emb");
+                        else if (name.rfind("past_", 0) == 0) sin[name] = state.at("present_" + name.substr(5));
+                        else throw std::runtime_error("unexpected stage input: " + name);
                     }
-                    const float* last = &all_logits[all_logits.size() - 1025];
+                    state = plan->run(sin);
+                    auto& lb = state.at("logits_penalized");
+                    size_t ln = (size_t)lb.numel();
+                    const float* last = (const float*)lb.data + (ln - 1025);
+                    all_logits.insert(all_logits.end(), last, last + 1025);
                     int64_t pred = std::max_element(last, last + 1025) - last;
                     if (pred == traj[t + 1]) { agree++; row_agree++; }
                     total++;
-                    ydata()[yshape()[1] - 1] = traj[t + 1];
+                    auto ysh = state.at("y").shape;
+                    ydata()[ysh[1] - 1] = traj[t + 1];
                 }
                 rows.push_back({row_agree, (int)traj.size() - 1});
                 auto ms = [](Clk::time_point a, Clk::time_point b) {
@@ -259,13 +203,13 @@ int main(int argc, char** argv) {
         if (!ref_path.empty()) {
             std::ifstream f(ref_path, std::ios::binary);
             std::vector<char> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-            std::vector<float> ref(raw.size() / 4);
-            memcpy(ref.data(), raw.data(), ref.size() * 4);
-            if (ref.size() != all_logits.size()) throw std::runtime_error("ref dump size mismatch");
+            std::vector<float> refv(raw.size() / 4);
+            memcpy(refv.data(), raw.data(), refv.size() * 4);
+            if (refv.size() != all_logits.size()) throw std::runtime_error("ref dump size mismatch");
             maxdiff = 0;
             ref_argmax_agree = 0;
-            for (size_t step = 0; step * 1025 < ref.size(); step++) {
-                const float* a = &ref[step * 1025];
+            for (size_t step = 0; step * 1025 < refv.size(); step++) {
+                const float* a = &refv[step * 1025];
                 const float* b = &all_logits[step * 1025];
                 for (int i = 0; i < 1025; i++) maxdiff = std::max(maxdiff, (double)std::fabs(a[i] - b[i]));
                 if ((std::max_element(a, a + 1025) - a) == (std::max_element(b, b + 1025) - b)) ref_argmax_agree++;
@@ -275,7 +219,7 @@ int main(int argc, char** argv) {
             std::ofstream f(dump_path, std::ios::binary);
             f.write((const char*)all_logits.data(), all_logits.size() * 4);
         }
-        std::cout << "{\"mode\": \"" << mode << "\", \"tf_agree\": " << agree << ", \"tf_total\": " << total
+        std::cout << "{\"mode\": \"native-" << mode << "\", \"tf_agree\": " << agree << ", \"tf_total\": " << total
                   << ", \"tf_rate\": " << (total ? (double)agree / total : 0)
                   << ", \"steps\": " << all_logits.size() / 1025;
         if (maxdiff >= 0) std::cout << ", \"ref_max_logit_diff\": " << maxdiff << ", \"ref_argmax_agree\": " << ref_argmax_agree;

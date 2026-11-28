@@ -1,11 +1,7 @@
 // Native declarations for the vits packed kernels (vits_kernels.cpp):
 // dequantization, kernel stats, tier dispatch, and the conv /
-// conv-transpose / gather entry points. Split out of vits_packed.h in
-// native phase 2 (same treatment packed.h got in phase 1) so the
-// native engine and its validation tools link the kernels without the
-// ORT glue header. vits_packed.h includes this header and adds the
-// OrtCustomOp plumbing; the math contract is unchanged (see the
-// vits_packed.h header comment).
+// conv-transpose / gather entry points, shared by the native engine
+// and its validation tools.
 #pragma once
 
 #include <atomic>
@@ -57,22 +53,6 @@ struct VcStats {
 };
 inline VcStats& vc_stats() { static VcStats s; return s; }
 
-// Kernel tiers, from runtime feature detection. Wider tiers register in
-// vits_kernels.cpp; the scalar implementation is always the floor.
-enum class KernelTier { Scalar, Avx2, Neon, Sdot };
-inline KernelTier active_tier() {
-    static const KernelTier t = [] {
-#if defined(__x86_64__)
-        if (cpu::features().avx2) return KernelTier::Avx2;
-#elif defined(__aarch64__)
-        if (cpu::features().sdot) return KernelTier::Sdot;
-        if (cpu::features().neon) return KernelTier::Neon;
-#endif
-        return KernelTier::Scalar;
-    }();
-    return t;
-}
-
 // Fast kernels (vits_kernels.cpp). Conv1d: X (N, Ci, L) -> Y (N, O, Lout),
 // group 1, weight rows = output channels. ConvTranspose1d: X (N, Ci, L)
 // -> Y (N, O, Tout), weight rows = input channels.
@@ -116,9 +96,9 @@ bool conv_tile_has_avx512();
 #endif
 
 // Bench/diagnostics hook: force the conv tile choice (-1 = auto,
-// 0 = generic, 1 = NEON; the NEON choice still requires the runtime
-// NEON feature and the window precondition). Env V2PP_VITS_TILE=
-// generic|neon is the process-level equivalent. Production code
+// 0 = generic tile, 1 = fast tile: the AVX2/AVX-512 dispatch, still
+// subject to the window precondition). Env V2PP_VITS_TILE=
+// generic|avx2 is the process-level equivalent. Production code
 // never calls this; it exists so one binary can A/B both tiles.
 void vits_tile_override(int v);
 

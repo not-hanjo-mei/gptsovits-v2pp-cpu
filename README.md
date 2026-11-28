@@ -76,9 +76,12 @@ frontend data under `host/data/`, reference packs under
 `host/refpacks/`, and — only for runtime extraction — the assets
 under `host/refextract/` (how to build those is in
 [tools/REFEXTRACT_ASSETS.md](tools/REFEXTRACT_ASSETS.md)). No model
-weights are distributed with this repository; bring your own
-v2ProPlus `.ckpt`/`.pth` pair and convert it with the scripts in
-[`tools/`](tools/).
+weights are distributed with this repository. To use your own
+v2ProPlus `.ckpt`/`.pth` pair, first export it to ONNX graphs with
+the [Genie-TTS](https://github.com/High-Logic/Genie-TTS) converter;
+the script chain in [`tools/`](tools/) then turns the fp32 graphs
+into the runtime layout above, including the W4 packs — see
+[tools/CONVERT.md](tools/CONVERT.md).
 
 Run:
 
@@ -103,6 +106,8 @@ one result line per request with the output wav path and timings.
 | `top_k` / `top_p` / `temperature` | 20 / 0.9 / 0.85 | Sampling controls |
 | `greedy` | `false` | Greedy decoding instead of sampling |
 | `stream` | `false` | Emit audio in 25-token chunks (`reqNNN.pcm`) |
+| `chunk_tokens` | 25 | Tokens per streaming chunk (with `stream`) |
+| `chunk_ctx` | 8 | Context tokens on each side of a streaming chunk (with `stream`) |
 | `ref_wav` + `ref_text` | — | Extract the reference at runtime instead of using `tag` |
 | `ref_lang` | `"zh"` | Prompt language for runtime extraction (`"zh"` or `"en"`) |
 | `ref_save` | `false` | Also save a runtime-extracted reference as a reusable pack |

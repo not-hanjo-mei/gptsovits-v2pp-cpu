@@ -1,7 +1,7 @@
 // Per-graph packed descriptors over a shared content-addressed store
 // for the native engine (mirrors packed::WeightPool::load, but hands
 // out raw pointers for the native engine's PackedLookup instead of
-// Ort::Value views). Extracted from tf_check_free.cpp in phase 2 so the
+// Ort::Value views). Extracted from tf_check.cpp in phase 2 so the
 // host and the vits validation tool bind vits pools the same way.
 #pragma once
 

@@ -1,4 +1,4 @@
-// deess2air output stage (DEESS.md v2, user-approved by listening):
+// deess2air output stage (v2, user-approved by listening):
 // split-band dynamic de-esser (slope 1.0, cap 5 dB; halved from the
 // original 2.0/10 dB after listening showed the ratio detector ducking
 // weak fricatives like TH by up to ~9 dB) followed by a static

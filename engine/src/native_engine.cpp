@@ -270,8 +270,8 @@ inline void mm_saxpy(bool use_avx2, const uint16_t* bh, float av, const float* b
 }
 
 void k_matmul(const RT& A0, const RT& B0, RT& C, Scratch& sc, const uint16_t* Bf16 = nullptr) {
-    // FE_MM_DEBUG=1: dump shapes/strides of the first 400 calls.
-    if (std::getenv("FE_MM_DEBUG")) {
+    // V2PP_MM_DEBUG=1: dump shapes/strides of the first 400 calls.
+    if (std::getenv("V2PP_MM_DEBUG")) {
         static int mm_dbg = 0;
         if (mm_dbg++ < 400) {
             auto fmt = [](const RT& t) {
@@ -997,7 +997,7 @@ bool unop_rows(UnOp op, const RT& A, RT& Y, double alpha, const int64_t* as, con
     return true;
 }
 
-// BINOP path histogram (diagnostics under FE_PROFILE): which k_binop
+// BINOP path histogram (diagnostics under V2PP_PROFILE): which k_binop
 // path serves each call, with time, elements and the slowest single
 // call per path. Printed by prof_print alongside the per-kind table.
 // Kept from the 2026-11-10 knife-5 diagnosis (design notes
@@ -1005,7 +1005,7 @@ bool unop_rows(UnOp op, const RT& A, RT& Y, double alpha, const int64_t* as, con
 struct BinopPathStat { long n = 0; double us = 0; long long elems = 0; double max_us = 0; };
 static BinopPathStat g_binop_paths[6];
 static const char* g_binop_path_names[6] = {"f32_fast", "rows", "walk_par", "serial_odom", "generic_odom", "axis_rows"};
-static bool fe_profile_on() { static const bool on = std::getenv("FE_PROFILE") != nullptr; return on; }
+static bool v2pp_profile_on() { static const bool on = std::getenv("V2PP_PROFILE") != nullptr; return on; }
 
 // Generalized rows for the case binop_rows misses only because the
 // flat axis is not the last one: walk all but one axis as an outer
@@ -1071,7 +1071,7 @@ bool binop_axis_rows(BinOp op, const RT& A, const RT& B, RT& Y, const int64_t* a
 }
 
 void k_binop(BinOp op, const RT& A, const RT& B, RT& Y) {
-    const bool prof = fe_profile_on();
+    const bool prof = v2pp_profile_on();
     const auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto note = [&](int path) {
         if (!prof) return;
@@ -1091,7 +1091,7 @@ void k_binop(BinOp op, const RT& A, const RT& B, RT& Y) {
             if (binop_rows(op, A, B, Y, ca, cb, cy, cr, cs)) { note(1); return; }
             if (binop_axis_rows(op, A, B, Y, ca, cb, cy, cr, cs)) { note(5); return; }
             if (Y.numel() >= 8192) {
-                if (std::getenv("FE_WALK_DEBUG")) {
+                if (std::getenv("V2PP_WALK_DEBUG")) {
                     int r = (int)Y.shape.size();
                     std::fprintf(stderr, "[WALK] op=%d rank=%d shape=", (int)op, r);
                     for (int d = 0; d < r; d++) std::fprintf(stderr, "%s%lld", d ? "x" : "", (long long)Y.shape[d]);
@@ -2706,7 +2706,7 @@ int sym_structural(Compiler& C, const onnxm::Node& n, const std::vector<int>& in
     Impl& im = C.im;
     const std::string& op = n.op;
     Value& A = im.vals[ins[0]];
-    if (std::getenv("FE_DEBUG") && n.name.find("attn_layers.0") != std::string::npos)
+    if (std::getenv("V2PP_DEBUG") && n.name.find("attn_layers.0") != std::string::npos)
         std::fprintf(stderr, "[sym] %s %s in0kind=%d\n", op.c_str(), n.name.c_str(), (int)A.kind);
     if (op == "Concat") {
         // Concat is handled before the SYMVAL-first-input check below:
@@ -3213,7 +3213,7 @@ static bool eff_dyn(Impl& im, int vid) {
 void lower_node(Compiler& C, const onnxm::Node& n) {
     Impl& im = C.im;
     const std::string& op = n.op;
-    if (std::getenv("FE_DEBUG")) std::fprintf(stderr, "[lower] %s %s\n", op.c_str(), n.name.c_str());
+    if (std::getenv("V2PP_DEBUG")) std::fprintf(stderr, "[lower] %s %s\n", op.c_str(), n.name.c_str());
     std::vector<int> ins;
     if (op == "PackedMatMul") {
         // Packed slots (__pk/__sc/__ze) are not plan values; only the
@@ -3972,7 +3972,7 @@ void lower_node(Compiler& C, const onnxm::Node& n) {
     if (op == "Concat") {
         if (C.all_sym_or_const(ins)) {
             int r = sym_structural(C, n, ins);
-            if (std::getenv("FE_DEBUG") && n.name.find("attn_layers.0") != std::string::npos)
+            if (std::getenv("V2PP_DEBUG") && n.name.find("attn_layers.0") != std::string::npos)
                 std::fprintf(stderr, "[concat] %s sym=%d kinds=%d,%d,%d,%d\n", n.name.c_str(), r,
                              (int)im.vals[ins[0]].kind, (int)im.vals[ins[1]].kind,
                              ins.size() > 2 ? (int)im.vals[ins[2]].kind : -9,
@@ -6440,7 +6440,7 @@ std::shared_ptr<Plan> Plan::compile(const onnxm::Graph& g, std::string label, bo
     }
     for (auto& n : g.nodes) {
         lower_node(C, n);
-        if (std::getenv("FE_DEBUG") && !n.outputs.empty() &&
+        if (std::getenv("V2PP_DEBUG") && !n.outputs.empty() &&
             n.name.find("attn_layers.0") != std::string::npos) {
             auto it = im->by_name.find(n.outputs[0]);
             if (it != im->by_name.end())
@@ -6580,7 +6580,7 @@ std::vector<int64_t> read_meta_ints(const RT& t) {
     return r;
 }
 
-// FE_PROFILE accumulators (see Plan::run). Kind order matches enum SK.
+// V2PP_PROFILE accumulators (see Plan::run). Kind order matches enum SK.
 // Totals are kept per plan label so a decode step (stage plans) can be
 // read separately from prefill (first) and the encoder.
 struct ProfAcc { double us[44] = {}; long n[44] = {}; };
@@ -6600,13 +6600,13 @@ static void prof_print() {
     for (auto& kv : g_prof) {
         auto b = g_prof_bind.find(kv.first), e = g_prof_exec.find(kv.first);
         if (b != g_prof_bind.end())
-            std::fprintf(stderr, "[FE_PROFILE] plan=%s runs=%ld bind %.1f ms exec %.1f ms\n", kv.first.c_str(),
+            std::fprintf(stderr, "[V2PP_PROFILE] plan=%s runs=%ld bind %.1f ms exec %.1f ms\n", kv.first.c_str(),
                          g_prof_runs[kv.first], b->second / 1000.0, e->second / 1000.0);
-        std::fprintf(stderr, "[FE_PROFILE] per-kind totals, plan=%s:\n", kv.first.c_str());
+        std::fprintf(stderr, "[V2PP_PROFILE] per-kind totals, plan=%s:\n", kv.first.c_str());
         for (int i = 0; i < 27; i++)
             if (kv.second.n[i]) std::fprintf(stderr, "  %-10s %8ld calls %12.1f ms\n", g_prof_names[i], kv.second.n[i], kv.second.us[i] / 1000.0);
     }
-    std::fprintf(stderr, "[FE_PROFILE] binop paths (all plans):\n");
+    std::fprintf(stderr, "[V2PP_PROFILE] binop paths (all plans):\n");
     for (int i = 0; i < 6; i++)
         if (g_binop_paths[i].n)
             std::fprintf(stderr, "  %-12s %8ld calls %12.1f ms  %14lld elems  max %.1f ms\n",
@@ -6732,7 +6732,7 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
     im.lookup = lookup_;
     static const bool no_kv = std::getenv("V2PP_NO_KV") != nullptr;
     im.kv = no_kv ? nullptr : kv_cache_;
-    static const bool prof_run = std::getenv("FE_PROFILE") != nullptr;
+    static const bool prof_run = std::getenv("V2PP_PROFILE") != nullptr;
     auto run_t0 = std::chrono::steady_clock::now();
     int nv = (int)im.vals.size();
     // Bind workspace (Impl members; capacities persist across runs).
@@ -6772,13 +6772,9 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
                 int64_t rows = t.shape.empty() ? 0 : t.shape[0];
                 int64_t rowf = rows > 0 ? t.numel() / rows : 0;
                 if (slot.len < 0 || slot.len != rows) {
-                    // V2PP_KV_INIT_CAP (rows) overrides the
-                    // initial capacity; small values exercise the
-                    // growth path in tests.
-                    static const int64_t init_cap = [] {
-                        const char* e = std::getenv("V2PP_KV_INIT_CAP");
-                        return e ? std::atoll(e) : 1024;
-                    }();
+                    // Initial capacity in rows; the cache grows
+                    // from here as the sequence lengthens.
+                    static const int64_t init_cap = 1024;
                     slot.reserve(std::max<int64_t>(rows * 2, init_cap), rowf);
                     // The source may be a strided view (the first
                     // plan's presents are row-strided slices of the
@@ -6952,16 +6948,6 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
     std::vector<size_t>& off_o = im.boff_o;
     size_t arena_total = plan_arena(work, im.arena, off_w);
     size_t out_total = plan_arena(outa, im.out_arena, off_o);
-#if defined(__linux__)
-    // V2PP_HUGEPAGES=1: ask THP to back the big arenas with 2 MB
-    // pages (advisory; the streaming kernels walk these end to end
-    // every step). Experiment gate, default off.
-    static const bool hugepages = std::getenv("V2PP_HUGEPAGES") != nullptr;
-    if (hugepages) {
-        if (im.arena.size() >= (2u << 20)) madvise(im.arena.data(), im.arena.size(), MADV_HUGEPAGE);
-        if (im.out_arena.size() >= (2u << 20)) madvise(im.out_arena.data(), im.out_arena.size(), MADV_HUGEPAGE);
-    }
-#endif
     arena_bytes_ = arena_total + out_total;
     for (auto& a : allocs) {
         RT r;
@@ -7152,7 +7138,7 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
         }
         resolve_view(i);
     }
-    // Execute steps. FE_PROFILE=1 accumulates wall time per step kind
+    // Execute steps. V2PP_PROFILE=1 accumulates wall time per step kind
     // across all plans in the process and prints a table at exit.
     static const bool profile = prof_run;
     if (profile) {

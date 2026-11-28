@@ -1,7 +1,7 @@
 // TTS host: GPT-SoVITS v2ProPlus synthesis with a host-controlled
-// decode loop. Loads weight-only packs (W4 or W8 GPT, W8 vits), dequantizes
-// them in-process and injects the fp32 tensors into the fp32 graph templates
-// from Stage 1. Reference conditioning (incl. prompt-encoder outputs) comes
+// decode loop. Loads weight-only packs (W4 GPT, hybrid W4/W8 vits)
+// and runs them on the native engine's plans compiled from the
+// packed graph files. Reference conditioning (incl. prompt-encoder outputs) comes
 // from offline .rpk packs. A request may instead carry
 // "ref_wav" + "ref_text": the five tensors are then extracted
 // at runtime (refextract.h, native engine only) and cached by
@@ -32,11 +32,9 @@
 #include "g2p.h"
 #include "json_min.h"
 #include "npz.h"
-// Native-only build: packed.h / vits_packed.h are the ORT custom-op glue
-// and are bypassed entirely; the native engine needs only the native
-// core (BlobStore, kernel pool) from packed_core.h.
+// The native engine needs only the native core (BlobStore,
+// kernel pool) from packed_core.h.
 #include "packed_core.h"
-#include "patch.h"
 #include "refextract.h"
 #include "rpk.h"
 
@@ -71,11 +69,7 @@ static void write_file(const std::string& path, const uint8_t* data, size_t n) {
 // ---------------- native engine state ----------------
 // The native engine runs a packed-residency configuration
 // (W4 GPT pools + E vits pool over one BlobStore), with plans
-// compiled from the packed graph files. --vits-baked runs the
-// baked fp32 vits graph on the native engine instead: the
-// template's initializers are replaced in place by the E pack's
-// restored fp32 tensors, so the plan sees exactly the baked
-// model's weights.
+// compiled from the packed graph files.
 struct NativeHost {
     std::shared_ptr<packed::BlobStore> store;
     std::unique_ptr<NativePool> pool_f, pool_s, pool_v;
@@ -84,7 +78,6 @@ struct NativeHost {
     // lazily on the first stream request. vits_split marks that the
     // split graphs belong to this host's vits path.
     std::shared_ptr<nativeeng::Plan> vits_front, vits_dec;
-    bool vits_baked = false;
     bool vits_split = false;
 };
 
@@ -95,37 +88,6 @@ static std::shared_ptr<nativeeng::Plan> compile_plan_file(const std::string& pat
     std::cerr << "[load] native plan " << label << " compiled in " << (int)ms_since(t0)
               << " ms, " << p->step_count() << " steps; rss " << rss_kb() / 1024 << " MB\n";
     return p;
-}
-
-static void patch_graph_inplace(onnxm::Graph& g, const std::string& root, const std::string& pack_path,
-                                const Json& manifest_sec) {
-    Npz npz;
-    npz.load(pack_path);
-    std::vector<std::pair<std::string, std::string>> name_scheme;
-    std::map<std::string, std::vector<int64_t>> shapes;
-    const Json* entries = manifest_sec.find("manifest");
-    if (!entries || entries->type != Json::Arr) throw std::runtime_error("manifest: no entries list");
-    for (auto& e : entries->arr) {
-        std::string name = e.find("name")->as_str();
-        name_scheme.push_back({name, e.find("scheme")->as_str()});
-        std::vector<int64_t> shp;
-        for (auto& d : e.find("shape")->arr) shp.push_back((int64_t)d.as_num());
-        shapes[name] = shp;
-    }
-    auto repl = restore_pack(npz, name_scheme, shapes);
-    int replaced = 0;
-    for (auto& t : g.initializers) {
-        auto it = repl.find(t.name);
-        if (it == repl.end()) continue;
-        t.data_type = 1;
-        t.dims = it->second.shape;
-        t.data.assign((const uint8_t*)it->second.data.data(),
-                      (const uint8_t*)it->second.data.data() + it->second.data.size() * 4);
-        replaced++;
-    }
-    if (replaced != (int)repl.size())
-        throw std::runtime_error("patch_graph_inplace: replaced " + std::to_string(replaced) + " of " +
-                                 std::to_string(repl.size()) + " pack entries");
 }
 
 static nativeeng::Tensor ft_from_rpk(const RpkTensor& t) {
@@ -306,33 +268,25 @@ static bool contains_cjk(const std::string& s) {
 
 int main(int argc, char** argv) {
     std::string root;  // --root is required (no baked-in default)
-    std::string outdir, emit_dir;
-    int gpt_bits = 4, threads = 4;
+    std::string outdir;
+    int threads = 4;
     // Packed residency is the native engine's only GPT load path
     // (weights stay packed in per-graph pools, fused-dequant
     // kernels; W4 only). --fp32-graphs selects the
     // standard-precision load path instead.
-    bool vits_baked = false;
     bool fp32_graphs = false;  // --fp32-graphs: standard-precision load path (native engine)
     bool fp16_weights = false;  // --fp16-weights: fp16 weight storage for the GPT plans (fp32 path only)
     // The native engine is the only engine. GPT runs packed
     // residency (W4) and vits packed residency by default, or the
-    // baked fp32 vits graph with --vits-baked -- all on
-    // native_engine plans.
+    // standard-precision fp32 graphs with --fp32-graphs.
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() { return std::string(argv[++i]); };
         if (a == "--root") root = next();
         else if (a == "--outdir") outdir = next();
-        else if (a == "--gpt-bits") gpt_bits = std::stoi(next());
         else if (a == "--threads") threads = std::stoi(next());
-        // --vits-baked: keep vits on the baked fp32 graph while GPT
-        // stays packed. Attribution/debugging only; the default is
-        // vits packed residency.
-        else if (a == "--vits-baked") vits_baked = true;
         else if (a == "--fp32-graphs") fp32_graphs = true;
         else if (a == "--fp16-weights") fp16_weights = true;
-        else if (a == "--emit-models") emit_dir = next();
         else if (a == "--g2p-stdin") { /* handled below */ }
         else if (a == "--deess-file") { i += 2; /* handled below */ }
         else { std::cerr << "unknown arg: " << a << "\n"; return 2; }
@@ -383,11 +337,8 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    if (outdir.empty() && emit_dir.empty()) { std::cerr << "--outdir required\n"; return 2; }
-    if (gpt_bits != 4 && gpt_bits != 8) { std::cerr << "--gpt-bits must be 4 or 8\n"; return 2; }
+    if (outdir.empty()) { std::cerr << "--outdir required\n"; return 2; }
     if (fp16_weights && !fp32_graphs) { std::cerr << "--fp16-weights requires --fp32-graphs\n"; return 2; }
-    if (!fp32_graphs && gpt_bits != 4) { std::cerr << "--gpt-bits 4 only without --fp32-graphs (packed graphs are W4)\n"; return 2; }
-    if (!emit_dir.empty()) { std::cerr << "--emit-models is no longer supported\n"; return 2; }
 
     try {
         auto t_boot = Clock::now();
@@ -397,11 +348,11 @@ int main(int argc, char** argv) {
             man_hybrid = JsonParser(read_text(root + "/wo-packs/manifest_vits_w4hybrid.json")).parse();
         }
         // vits always loads the variant-E hybrid pack (enc_p + quantizer codebook
-        // in W8, the rest W4; see VITS-W4.md). GPT packs follow --gpt-bits.
+        // in W8, the rest W4). GPT packs are W4.
         // Packed GPT state: one descriptor pool per graph, all
         // backed by ONE content-addressed BlobStore (packed_core.h).
         cpu::log_features("host");
-        std::cerr << "[load] gpt_bits=" << gpt_bits << " threads=" << threads << "\n";
+        std::cerr << "[load] threads=" << threads << "\n";
         // ---- native engine load ----
         NativeHost fh;
         {
@@ -462,23 +413,11 @@ int main(int argc, char** argv) {
                 fh.stage_a->set_packed_lookup(fh.pool_s->lookup());
                 fh.stage_b = compile(root + "/host/packed_graphs/t2s_stage_decoder_fp32.onnx", "gpt_stage_b");
                 fh.stage_b->set_packed_lookup(fh.pool_s->lookup());
-                fh.vits_baked = vits_baked;
-                if (vits_baked) {
-                    auto t0 = Clock::now();
-                    onnxm::Graph g = onnxm::load_model(root + "/work/folded/vits_wnfold.onnx");
-                    const Json* secnode = man_hybrid.find("sovits_vits")->find("w4hybrid");
-                    patch_graph_inplace(g, root, root + "/wo-packs/sovits_vits_w4hybrid.npz", *secnode);
-                    fh.vits = nativeeng::Plan::compile(g, "vits_baked");
-                    std::cerr << "[load] native plan vits_baked compiled in " << (int)ms_since(t0) << " ms, "
-                              << fh.vits->step_count() << " steps; rss " << rss_kb() / 1024 << " MB\n";
-                } else {
-                    fh.vits = compile(root + "/host/packed_graphs/vits_wnfold.onnx", "vits");
-                    fh.vits->set_packed_lookup(fh.pool_v->lookup());
-                    fh.vits_split = true;  // split graphs live next to the packed graph
-                }
+                fh.vits = compile(root + "/host/packed_graphs/vits_wnfold.onnx", "vits");
+                fh.vits->set_packed_lookup(fh.pool_v->lookup());
+                fh.vits_split = true;  // split graphs live next to the packed graph
             }  // fp32_graphs / packed load paths
         }
-        if (!emit_dir.empty()) { std::cerr << "[emit] patched models written to " << emit_dir << "\n"; return 0; }
 
         G2P g2p;
         g2p.load(root + "/host/data");
@@ -623,8 +562,6 @@ int main(int argc, char** argv) {
                 std::string tag = getstr("tag", "neutral1");
                 std::string ref_wav = getstr("ref_wav", "");
                 std::string ref_text = getstr("ref_text", "");
-                double speed = getnum("speed", 1.0);
-                (void)speed;
                 int top_k = (int)getnum("top_k", 20);
                 double top_p = getnum("top_p", 0.9);
                 double temperature = getnum("temperature", 0.85);
@@ -632,7 +569,6 @@ int main(int argc, char** argv) {
                 const Json* gj = r.find("greedy");
                 bool greedy = gj && gj->type == Json::Bool && gj->b;
                 std::vector<std::string> notes;
-                if (r.find("speed")) notes.push_back("speed accepted but not applied: no graph input carries it");
                 const Json* rsj = r.find("ref_save");
                 bool ref_save = rsj && rsj->type == Json::Bool && rsj->b;
                 const std::map<std::string, RpkTensor>* refp = nullptr;
@@ -675,6 +611,8 @@ int main(int argc, char** argv) {
                 if (want_zh && zh_ext_ready) {
                     zh_ext.frontend_zh(text, text_ids, text_bert);
                 } else {
+                    if (!eng_ready && !want_zh)
+                        notes.push_back("english frontend unavailable; legacy g2p used");
                     text_ids = eng_ready ? eng_g2p.phones_to_ids(eng2p::u8_to_w(text))
                                          : g2p.text_to_ids("." + text, fb);
                     text_bert.assign(text_ids.size() * 1024, 0.0f);
@@ -709,7 +647,7 @@ int main(int argc, char** argv) {
                 double t_first = 0, t_dec = 0;
                 {
                     // Name-bound protocol on native plans (same as
-                    // tf_check_free): stage state ping-pongs between
+                    // tf_check): stage state ping-pongs between
                     // two Plan instances so the previous step's outputs
                     // feed back as inputs without copies.
                     t0 = Clock::now();
@@ -955,7 +893,7 @@ int main(int argc, char** argv) {
                 }
                 double t_vits = ms_since(t0);
 
-                // Output stage (DEESS.md v2): deess2air before silence trimming.
+                // Output stage: deess2air before silence trimming.
                 // Per-request field "deess" (default true) toggles it.
                 const Json* dj = r.find("deess");
                 bool use_deess = !(dj && dj->type == Json::Bool && !dj->b);

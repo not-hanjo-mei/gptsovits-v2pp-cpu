@@ -1,16 +1,9 @@
 // Micro-benchmark + numeric cross-check for the W4 GEMV tiers
-// (packed_core.h), no ORT, no engine. Timing goes through the public
-// dispatchers, so the V2PP_GEMV_I8 / V2PP_NEON_GEMV environment
-// selects the variant exactly as in production:
-//   V2PP_GEMV_I8=0                    fp32 floor (scalar A / block B)
-//   V2PP_GEMV_I8=0 V2PP_NEON_GEMV=1 fp32 NEON GEMV (aarch64)
-//   V2PP_GEMV_I8=sim                  portable integer i8 executor
-//   (unset, aarch64 + SDOT)             NEON i8 executor (round-2 default)
-// The correctness section calls the executors directly and compares
-// against a double-precision dequantized reference; the portable and
-// NEON i8 executors must agree bit-exactly (max diff 0). For mode A
-// it reports the whole-K (round 1) and block (round 2) forms side by
-// side, and the timing section A/Bs them through direct calls.
+// (packed_core.h), no ORT, no engine. The correctness section calls
+// the executors directly and compares against a double-precision
+// dequantized reference; the timing section goes through the public
+// dispatchers (gemv_a_w4 / gemm_b_w4), which select the AVX2 tier
+// where the CPU reports it and the scalar floor otherwise.
 #include "packed_core.h"
 
 #include <chrono>
@@ -26,8 +19,7 @@ static double secs(Clk::time_point a, Clk::time_point b) {
     return std::chrono::duration<double>(b - a).count();
 }
 
-// Activation-like vector: N(0,1) with ~1% large outliers (the i8
-// quantization stress case).
+// Activation-like vector: N(0,1) with ~1% large outliers.
 static void fill_x(std::vector<float>& X, std::mt19937& rng) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (auto& v : X) v = nd(rng);
@@ -82,10 +74,8 @@ int main(int argc, char** argv) {
     set_kernel_threads(threads);
     std::mt19937 rng(7);
     const cpu::Features& F = cpu::features();
-    std::printf("gemv_bench: arch=%s neon=%d sdot=%d threads=%d V2PP_GEMV_I8=%s V2PP_NEON_GEMV=%s\n",
-                F.arch, (int)F.neon, (int)F.sdot, threads,
-                std::getenv("V2PP_GEMV_I8") ? std::getenv("V2PP_GEMV_I8") : "(unset)",
-                std::getenv("V2PP_NEON_GEMV") ? std::getenv("V2PP_NEON_GEMV") : "(unset)");
+    std::printf("gemv_bench: arch=%s avx2=%d fma=%d avx512=%d threads=%d\n",
+                F.arch, (int)F.avx2, (int)F.fma, (int)F.avx512, threads);
 
     // ---------------- correctness (direct executor calls) ----------
     {
@@ -104,29 +94,14 @@ int main(int argc, char** argv) {
                               p.sc[(size_t)i * ng + j / 64];
                 }
             for (int64_t j = 0; j < s.D; j++) ref[j] += bias[j];
-            std::vector<float> y0((size_t)s.D), y1((size_t)s.D), y2((size_t)s.D), yw((size_t)s.D);
+            std::vector<float> y0((size_t)s.D), y1((size_t)s.D);
             gemv_a_w4_scalar(X.data(), s.K, s.D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), y0.data());
-            gemv_a_w4_i8_portable(X.data(), s.K, s.D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), y1.data());
-            gemv_a_w4_i8_wk_portable(X.data(), s.K, s.D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), yw.data());
-            double m0, r0, m1, r1, mw, rw;
+            gemv_a_w4(X.data(), s.K, s.D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), y1.data());
+            double m0, r0, m1, r1;
             err_stats(y0, ref, &m0, &r0);
             err_stats(y1, ref, &m1, &r1);
-            err_stats(yw, ref, &mw, &rw);
-            std::printf("check A K=%lld D=%lld: fp32 maxerr %.3e | i8-block maxerr %.3e rms %.3e | i8-wk maxerr %.3e rms %.3e",
-                        (long long)s.K, (long long)s.D, m0, m1, r1, mw, rw);
-#if V2PP_PACKED_NEON
-            if (F.sdot) {
-                gemv_a_w4_i8_neon(X.data(), s.K, s.D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), y2.data());
-                double md = 0;
-                for (int64_t j = 0; j < s.D; j++) md = std::max(md, (double)std::fabs(y2[j] - y1[j]));
-                std::printf(" | i8-block-neon vs sim maxdiff %.3e", md);
-                gemv_a_w4_i8_wk_neon(X.data(), s.K, s.D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), y2.data());
-                md = 0;
-                for (int64_t j = 0; j < s.D; j++) md = std::max(md, (double)std::fabs(y2[j] - yw[j]));
-                std::printf(" | i8-wk-neon vs sim maxdiff %.3e", md);
-            }
-#endif
-            std::printf("\n");
+            std::printf("check A K=%lld D=%lld: scalar maxerr %.3e rms %.3e | dispatched maxerr %.3e rms %.3e\n",
+                        (long long)s.K, (long long)s.D, m0, r0, m1, r1);
         }
         for (auto s : {S{512, 512}, S{2048, 256}}) {
             PackB p = make_pack_b(s.K, s.D, rng);
@@ -142,21 +117,12 @@ int main(int argc, char** argv) {
                               p.sc[(size_t)j * ng + i / 64];
                 }
             for (int64_t j = 0; j < s.D; j++) ref[j] += bias[j];
-            std::vector<float> y1((size_t)s.D), y2((size_t)s.D);
-            gemv_b_w4_i8_portable(X.data(), s.K, s.D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), y1.data());
+            std::vector<float> y1((size_t)s.D);
+            gemm_b_w4(X.data(), 1, s.K, s.D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), y1.data());
             double m1, r1;
             err_stats(y1, ref, &m1, &r1);
-            std::printf("check B K=%lld D=%lld: i8-sim maxerr %.3e rms %.3e",
+            std::printf("check B K=%lld D=%lld: dispatched maxerr %.3e rms %.3e\n",
                         (long long)s.K, (long long)s.D, m1, r1);
-#if V2PP_PACKED_NEON
-            if (F.sdot) {
-                gemv_b_w4_i8_neon(X.data(), s.K, s.D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), y2.data());
-                double md = 0;
-                for (int64_t j = 0; j < s.D; j++) md = std::max(md, (double)std::fabs(y2[j] - y1[j]));
-                std::printf(" | i8-neon vs sim maxdiff %.3e", md);
-            }
-#endif
-            std::printf("\n");
         }
     }
 
@@ -183,7 +149,7 @@ int main(int argc, char** argv) {
         std::printf("gemv_a x4 shapes (one layer) = %.2f ms -> x24 layers = %.1f ms/step\n",
                     layer_ms, layer_ms * 24);
     }
-    // -------- direct A/B: mode A whole-K vs block (round 2) -------
+    // -------- direct A/B: mode A scalar vs AVX2 executor -------
     {
         int64_t K = 512, D = 1536;
         PackA p = make_pack_a(K, D, rng);
@@ -199,14 +165,9 @@ int main(int argc, char** argv) {
                         (long long)K, (long long)D, name, dt * 1e3,
                         (double)K * D / 1e9 / dt);
         };
-        timeit("wk-portable", [&] { gemv_a_w4_i8_wk_portable(X.data(), K, D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), Y.data()); });
-        timeit("block-portable", [&] { gemv_a_w4_i8_portable(X.data(), K, D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), Y.data()); });
-#if V2PP_PACKED_NEON
-        if (F.sdot) {
-            timeit("wk-neon", [&] { gemv_a_w4_i8_wk_neon(X.data(), K, D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), Y.data()); });
-            timeit("block-neon", [&] { gemv_a_w4_i8_neon(X.data(), K, D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), Y.data()); });
-        }
-#endif
+        timeit("scalar", [&] { gemv_a_w4_scalar(X.data(), K, D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), Y.data()); });
+        if (F.avx2 && F.fma)
+            timeit("avx2", [&] { gemv_a_w4_avx2(X.data(), K, D, p.pk.data(), p.sc.data(), p.ze.data(), bias.data(), Y.data()); });
     }
     {
         int64_t K = 512, D = 512;
