@@ -95,7 +95,7 @@ the first failure stops the run and names the stage):
 |---|---|---|
 | fold | `fold_transpose.py`, `wn_fold.py` | fold constant transposes (GPT graphs) and weight-norm closures (vits) -> `work/folded/`; the stage decoder's template is the **logits variant**, saved under the plain name, so the packed stage graph exposes `logits_penalized` (the host's sampler reads it) |
 | quant_gpt | `quant_wo.py` | GPT W4 packs (group-64 asymmetric RTN) + `wo-packs/manifest.json` + baked graphs in `work/wo_graphs/w4/` |
-| quant_vits | `vits_w4_hybrid.py` | vits hybrid "E" pack (enc_p + codebook at W8, rest W4) + `manifest_vits_w4hybrid.json` + baked E graph |
+| quant_vits | `vits_w4_hybrid.py` | vits hybrid pack + `manifest_vits_w4hybrid.json` + baked E graph; precision map: the hybrid's base map (enc_p + codebook at W8, rest W4) with dec and flow raised to W8, so every packed tensor ships at W8 (2026-11-29 quality pass; see `quantize_w4.py`) |
 | pack_gpt | `make_packed_graphs.py` | rewrite the two decoder graphs to `v2pp::PackedMatMul` -> `host/packed_graphs/` + sidecars |
 | pack_vits | `make_packed_vits.py` | rewrite vits to PackedConv/PackedConvTranspose/PackedGather -> `host/packed_graphs/vits_wnfold.onnx` + sidecar (+ noiseless probe pair in `work/memopt/`) |
 | split_vits | `split_vits.py` | split the packed vits at the decoder boundary -> `vits_front.onnx` + `vits_dec.onnx` (streaming) |
@@ -142,7 +142,7 @@ with the stock engine; nothing about the format changes.
 
 For the reference voice used in validation: GPT W4 packs total
 ~93 MB (encoder 2.2 MB, each decoder 45.3 MB), the vits hybrid pack
-is 43.5 MB, and the packed graphs are ~2 MB each. A full output
+is 62.8 MB, and the packed graphs are ~2 MB each. A full output
 root is several GB because it also carries the whole fp32 side
 (fp32_full, folded graphs, baked graphs, gate probes); the part
 the runtime loads in W4 mode is `wo-packs/` + `host/`.
@@ -154,7 +154,7 @@ With the check tools built (`cmake -S engine -B build`):
 ```
 build/tf_check   --root OUT                    # tf_agree 299/361
 build/tf_check   --root OUT --mode fp32        # tf_agree 361/361
-build/vits_check --root OUT                    # native_packed_vs_fp32 corr 0.959881
+build/vits_check --root OUT                    # native_packed_vs_fp32 corr 0.968016
 build/vits_check --root OUT --fp32 \
     --graph OUT/work/fp32_full/vits_fp32_noiseless.onnx   # corr 1.000000
 ```

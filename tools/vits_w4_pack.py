@@ -62,6 +62,58 @@ def dequant_w4(packed, scale, zero, shape2):
     return ((q.astype(np.float32) - zero[:, :, None].astype(np.float32)) * scale[:, :, None])
 
 
+# --- calibrated variants (vits-only; the functions above stay byte-identical
+# to quant_wo.py for the GPT packs). Same stored format -- packed nibbles /
+# int8 codes, fp32 scales, uint8 zeros -- only the chosen scale (and hence
+# codes) changes: per row (W8) or per group (W4), search a small grid of
+# range-shrink factors and keep the one with the lowest dequant MSE instead
+# of the outlier-driven min/max range. ---
+
+CAL_FACTORS = (1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6)
+
+
+def pack_w8_cal(w2):
+    mx = np.max(np.abs(w2), axis=1)
+    best_q = np.zeros(w2.shape, dtype=np.int8)
+    best_s = np.where(mx == 0, 1.0, mx / 127.0).astype(np.float32)
+    best_err = np.full(w2.shape[0], np.inf)
+    for f in CAL_FACTORS:
+        s = np.where(mx * f == 0, 1.0, mx * f / 127.0)
+        q = np.round(w2 / s[:, None]).clip(-127, 127)
+        err = np.sum((q * s[:, None] - w2) ** 2, axis=1)
+        take = err < best_err
+        if np.any(take):
+            best_q[take] = q[take].astype(np.int8)
+            best_s[take] = s[take].astype(np.float32)
+            best_err[take] = err[take]
+    return best_q, best_s
+
+
+def pack_w4_cal(w2):
+    rows, cols = w2.shape
+    wg = w2.reshape(rows, cols // GROUP, GROUP)
+    mn = wg.min(axis=2)
+    mx = wg.max(axis=2)
+    rng = mx - mn
+    best_q = np.zeros(wg.shape, dtype=np.uint8)
+    best_s = np.where(rng > 0, rng / 15.0, 1.0).astype(np.float32)
+    best_z = np.round(-mn / best_s).clip(0, 15).astype(np.uint8)
+    best_err = np.full(mn.shape, np.inf)
+    for f in CAL_FACTORS:
+        s = np.where(rng > 0, rng * f / 15.0, 1.0)
+        z = np.round(-mn / s).clip(0, 15)
+        q = np.round(wg / s[:, :, None] + z[:, :, None]).clip(0, 15)
+        err = np.sum(((q - z[:, :, None]) * s[:, :, None] - wg) ** 2, axis=2)
+        take = err < best_err
+        if np.any(take):
+            best_q[take] = q[take].astype(np.uint8)
+            best_s[take] = s[take].astype(np.float32)
+            best_z[take] = z[take].astype(np.uint8)
+            best_err[take] = err[take]
+    packed = (best_q[:, :, 0::2] << 4) | best_q[:, :, 1::2]
+    return packed, best_s, best_z
+
+
 def module_of(name):
     if '.enc_p.' in name or '/enc_p/' in name:
         return 'enc_p'
