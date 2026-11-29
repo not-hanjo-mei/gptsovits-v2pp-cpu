@@ -131,17 +131,19 @@ the shipped vits pack is the hybrid.
 
 `gpt_pack_promote.py` assembles a scratch root whose GPT side trades
 size for teacher-forced agreement with the fp32 tier (299/361 for the
-shipped RTN W4 packs on the reference voice). Its default recipe --
+RTN W4 packs on the reference voice). Its default recipe --
 all decoder MatMuls at W8 in the shared pack, the W8 encoder pack's
 baked encoder graph, the audio embedding baked at fp32 -- measures
 352/361 at ~80 MB of GPT packs, and its module docstring records the
-full sensitivity ladder it was derived from. The output root loads
+full sensitivity ladder it was derived from. The reference root
+ships this recipe. The output root loads
 with the stock engine; nothing about the format changes.
 
 ### Sizes
 
-For the reference voice used in validation: GPT W4 packs total
-~93 MB (encoder 2.2 MB, each decoder 45.3 MB), the vits hybrid pack
+For the reference voice used in validation: the promoted GPT packs
+total 80.3 MB (shared decoder pack 77.4 MB, encoder pack 2.9 MB;
+the RTN W4 packs are 47.4 MB), the vits hybrid pack
 is 62.8 MB, and the packed graphs are ~2 MB each. A full output
 root is several GB because it also carries the whole fp32 side
 (fp32_full, folded graphs, baked graphs, gate probes); the part
@@ -152,7 +154,7 @@ the runtime loads in W4 mode is `wo-packs/` + `host/`.
 With the check tools built (`cmake -S engine -B build`):
 
 ```
-build/tf_check   --root OUT                    # tf_agree 299/361
+build/tf_check   --root OUT                    # tf_agree 352/361 (promoted packs; RTN W4: 299/361)
 build/tf_check   --root OUT --mode fp32        # tf_agree 361/361
 build/vits_check --root OUT                    # native_packed_vs_fp32 corr 0.968016
 build/vits_check --root OUT --fp32 \
