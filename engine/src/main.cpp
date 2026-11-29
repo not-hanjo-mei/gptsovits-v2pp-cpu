@@ -618,6 +618,18 @@ struct Host {
             double temperature = rq.temperature;
             long long seed = rq.seed;
             bool greedy = rq.greedy;
+            // Graph-internal noise (RandomNormalLike in the GPT and
+            // vits graphs) draws from a per-plan counter that only
+            // ever advances, so without this a request's noise stream
+            // -- and with it the graph-sampled first token and the
+            // vits audio noise -- depends on everything this process
+            // synthesized before it. Resetting per request makes
+            // every request see the stream a fresh process's first
+            // request sees.
+            fh.first->reset_rng();
+            fh.stage_a->reset_rng();
+            fh.stage_b->reset_rng();
+            fh.vits->reset_rng();
             std::vector<std::string> notes;
             bool ref_save = rq.ref_save;
             const std::map<std::string, RpkTensor>* refp = nullptr;
@@ -864,6 +876,11 @@ struct Host {
                             fh.vits_dec = compile_plan_file(root + "/host/packed_graphs/vits_dec.onnx", "vits_dec");
                             fh.vits_dec->set_packed_lookup(fh.pool_v->lookup());
                         }
+                        // The vits noise lives in the front plan on
+                        // the streaming path; reset it per request
+                        // like the one-shot vits plan above.
+                        fh.vits_front->reset_rng();
+                        fh.vits_dec->reset_rng();
                         const std::string ZN = "/vq_model/Mul_2_output_0";
                         auto fout = fh.vits_front->run(make_vits_feed());
                         const nativeeng::Tensor& zt = fout.at(ZN);
