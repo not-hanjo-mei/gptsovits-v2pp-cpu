@@ -127,6 +127,17 @@ the packed graphs are built from it. The all-W4 vits pack
 (`vits_w4_pack.py` standalone) is likewise a measurement artifact;
 the shipped vits pack is the hybrid.
 
+### Higher-precision GPT packs (optional)
+
+`gpt_pack_promote.py` assembles a scratch root whose GPT side trades
+size for teacher-forced agreement with the fp32 tier (299/361 for the
+shipped RTN W4 packs on the reference voice). Its default recipe --
+all decoder MatMuls at W8 in the shared pack, the W8 encoder pack's
+baked encoder graph, the audio embedding baked at fp32 -- measures
+352/361 at ~80 MB of GPT packs, and its module docstring records the
+full sensitivity ladder it was derived from. The output root loads
+with the stock engine; nothing about the format changes.
+
 ### Sizes
 
 For the reference voice used in validation: GPT W4 packs total
