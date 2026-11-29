@@ -1,8 +1,6 @@
-# Provenance: generalized from the PotatoAmika-era tts-engine tree
-# (work/quant_wo.py). The packing math is unchanged; the original's
-# hard-coded BASE paths became CLI arguments, and the scheme set is
-# selectable (the shipped chain needs only w4 for the GPT graphs;
-# the vits graph is packed by vits_w4_hybrid.py instead).
+# The scheme set is selectable (the shipped chain needs only w4
+# for the GPT graphs; the vits graph is packed by vits_w4_hybrid.py
+# instead).
 """Weight-only packs for the GPT graphs: W4 (group 64, asymmetric,
 nibble-packed) and optionally W8 (per-channel symmetric).
 

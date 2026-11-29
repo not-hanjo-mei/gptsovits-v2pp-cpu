@@ -1,7 +1,4 @@
 #!/usr/bin/env python3
-# Provenance: generalized from the PotatoAmika-era tts-engine tree
-# (host/make_packed_vits.py). Rewrite logic unchanged; hard-coded
-# paths became CLI arguments.
 """Build the packed-residency vits graph (Stage 3 S10, step 2).
 
 Reads the folded vits graph + manifest_vits_w4hybrid.json (the

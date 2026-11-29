@@ -1,6 +1,5 @@
-# Provenance: copied from the PotatoAmika-era tts-engine tree
-# (wo-packs/dequant_wo.py), unchanged. Imported as a library by
-# make_packed_graphs.py (restore()); run standalone only for --check.
+# Imported as a library by make_packed_graphs.py (restore());
+# run standalone only for --check.
 """Reference dequantizer for the weight-only packs in this directory.
 
 Reads manifest.json + the .npz packs, restores fp32 weights, and (with --check)

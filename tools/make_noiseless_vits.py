@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# Provenance: generalized from the PotatoAmika-era tts-engine tree
-# (work/validate2.py, the Constant_7 patching snippet).
 """Make the noiseless variant of a vits fp32 graph: zero the noise
 scale Constant (the one producing /vq_model/Constant_7_output_0), so
 runs are deterministic and comparable across engines. Used for the

@@ -1,5 +1,3 @@
-# Provenance: copied from the PotatoAmika-era tts-engine tree
-# (work/fold_transpose.py); already path-free (argv in/out), unchanged.
 """Fold Transpose(initializer|Constant) into a new initializer; rewire consumers.
 Semantics-preserving: a transpose of a constant tensor is itself constant."""
 import sys, os

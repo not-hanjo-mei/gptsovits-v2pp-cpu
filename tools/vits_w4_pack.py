@@ -1,7 +1,5 @@
-# Provenance: generalized from the PotatoAmika-era tts-engine tree
-# (work/vits_w4_pack.py). Packing math unchanged; hard-coded paths
-# became CLI arguments. This module is also the library that
-# vits_w4_hybrid.py imports its pack/dequant functions from.
+# Also the library that vits_w4_hybrid.py imports its
+# pack/dequant functions from.
 """SoVITS vits W4 weight-only pack, same scheme as the GPT packs (quant_wo.py):
 group-64 asymmetric along the input axis, nibble-packed; tensors whose flattened
 input axis is not divisible by 64 fall back to W8 per-channel symmetric (annotated
