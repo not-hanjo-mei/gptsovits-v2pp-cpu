@@ -107,7 +107,7 @@ body where OpenAI's shape has them):
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--voice` | `neutral1` | Reference pack to speak with |
+| `--voice` | (required) | Reference pack to speak with |
 | `--seed` | 42 | Sampling seed |
 | `--top-k` / `--top-p` / `--temperature` | 20 / 0.9 / 0.85 | Sampling controls |
 | `--greedy` | off | Greedy decoding instead of sampling |
