@@ -6,9 +6,13 @@
 // work/deess2.py: zero-phase FFT magnitude split (order-6 Butterworth HP
 // magnitude at 5 kHz, lo = x - hi complement), power envelopes via truncated
 // exponential kernel (tau 3 ms), ratio detector R = 10log10(env(hi^2)/env(x^2)),
-// GR target = clip(2.0 * (R + 5 dB), 0, 10 dB), attack 0.5 ms / release 50 ms
-// smoothing in the dB domain on a 0.5 ms grid with linear interpolation to
-// samples. All state is per-call: nothing carries across sentences.
+// GR target = clip(1.0 * (R + 5 dB), 0, 5 dB), gated by the local broadband
+// envelope level relative to the sentence envelope peak (no cut more than
+// 28 dB below the peak, full authority 18 dB below it; the bare ratio
+// cannot distinguish quiet weak fricatives from loud harsh sibilance),
+// attack 0.5 ms / release 50 ms smoothing in the dB domain on a 0.5 ms
+// grid with linear interpolation to samples. All state is per-call:
+// nothing carries across sentences.
 // The only deviation from the numpy prototype: FFTs run on the next power of
 // two (zero-padded) instead of the exact padded length; the magnitude
 // response applied is the same continuous curve. Verified numerically
@@ -152,10 +156,30 @@ inline void deess2air(const float* in, size_t n, int sr, float* out) {
     auto e_h = exp_env_pow(hi.data(), n, 3.0, sr);
     auto e_b = exp_env_pow(x.data(), n, 3.0, sr);
     const double thr = -5.0, slope = 1.0, cap = 5.0;
+    // Absolute-level gate on the ratio detector. R alone cannot tell a
+    // loud harsh sibilant from a quiet weak fricative: both are nearly
+    // all high-band energy, so R sits near 0 dB for both and the cut
+    // fires at full strength on each (measured on the canonical
+    // sentence: the final TH of "path" lives 31-43 dB below the
+    // sentence envelope peak yet still drew 2-3.5 dB of cut, on top of
+    // the release tail). The gate scales the cut by the local broadband
+    // envelope level relative to this sentence's envelope peak: no
+    // authority kGateFloorDb below the peak, fading in over
+    // kGateRampDb above that. Loud sibilance (the seashells test
+    // sentence's strong-fire samples sit at a median of -12 dB re peak)
+    // keeps full authority. Applied to the target before the
+    // attack/release smoothing below, so gate transitions are smoothed
+    // by the same attack/release time constants.
+    const double kGateFloorDb = 28.0, kGateRampDb = 10.0;
+    double e_ref = 0.0;
+    for (size_t i = 0; i < n; i++) e_ref = std::max(e_ref, e_b[i]);
     std::vector<double> gr_t(n);
     for (size_t i = 0; i < n; i++) {
         double R = 10.0 * std::log10((e_h[i] + 1e-18) / (e_b[i] + 1e-18));
-        gr_t[i] = std::min(std::max(slope * (R - thr), 0.0), cap);
+        double cut = std::min(std::max(slope * (R - thr), 0.0), cap);
+        double l_rel = 10.0 * std::log10((e_b[i] + 1e-18) / (e_ref + 1e-18));
+        double gate = std::min(std::max((l_rel + kGateFloorDb) / kGateRampDb, 0.0), 1.0);
+        gr_t[i] = cut * gate;
     }
 
     // ---- attack/release smoothing on a 0.5 ms grid + linear interpolation ----
