@@ -1,29 +1,41 @@
-// TTS host: GPT-SoVITS v2ProPlus synthesis with a host-controlled
-// decode loop. Loads weight-only packs (W4 GPT, hybrid W4/W8 vits)
-// and runs them on the native engine's plans compiled from the
-// packed graph files. Reference conditioning (incl. prompt-encoder outputs) comes
-// from offline .rpk packs. A request may instead carry
-// "ref_wav" + "ref_text": the five tensors are then extracted
-// at runtime (refextract.h, native engine only) and cached by
-// content hash for the life of the process. "ref_lang" picks
-// the prompt language ("zh" default, "en" for English: the
+// v2pp: GPT-SoVITS v2ProPlus synthesis on the native engine.
+// One binary, three subcommands:
+//
+//   v2pp say    one-shot synthesis to a wav file
+//   v2pp serve  OpenAI-compatible speech API over HTTP
+//   v2pp root   assemble an engine root directory from converted assets
+//
+// All three drive the Host below in-process: it loads weight-only
+// packs (W4 GPT, hybrid W4/W8 vits) and runs them on the native
+// engine's plans compiled from the packed graph files. Reference
+// conditioning (incl. prompt-encoder outputs) comes from offline
+// .rpk packs. A request may instead carry ref_wav + ref_text: the
+// five tensors are then extracted at runtime (refextract.h) and
+// cached by content hash for the life of the process. ref_lang
+// picks the prompt language ("zh" default, "en" for English: the
 // English G2P port and a zero ref_bert, as upstream). With
-// "ref_save": true the tensors are also written to
-// host/refpacks/<hash>.rpk and registered in the sidecar
-// rt_index.json, so later processes can use them as
-// {"tag": "rt:<hash>"} like any offline pack.
-// Interface: resident process, stdin one JSON request per line, one wav file
-// per request into --outdir, one JSON result line on stdout per request.
+// ref_save the tensors are also written to host/refpacks/<hash>.rpk
+// and registered in the sidecar rt_index.json, so later processes
+// can use them as {"tag": "rt:<hash>"} like any offline pack.
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <random>
 #include <set>
 #include <sstream>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include "cpu.h"
 #include "deess.h"
@@ -37,6 +49,8 @@
 #include "packed_core.h"
 #include "refextract.h"
 #include "rpk.h"
+
+namespace fs = std::filesystem;
 
 using Clock = std::chrono::steady_clock;
 static double ms_since(Clock::time_point t0) {
@@ -64,7 +78,22 @@ static void write_file(const std::string& path, const uint8_t* data, size_t n) {
     f.write((const char*)data, n);
 }
 
-// ---------------- model loading ----------------
+// FNV-1a content hash of a runtime reference, mixed in the order
+// wav bytes, prompt text bytes, language bytes. This is the hash
+// the saved pack file name and the "rt:<hash>" tag derive from.
+static std::string ref_content_hex(const uint8_t* wav, size_t wav_n, const std::string& text,
+                                   const std::string& lang) {
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](const uint8_t* p, size_t n) {
+        for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
+    };
+    mix(wav, wav_n);
+    mix((const uint8_t*)text.data(), text.size());
+    mix((const uint8_t*)lang.data(), lang.size());
+    char key[24];
+    snprintf(key, sizeof key, "%016llx", (unsigned long long)h);
+    return key;
+}
 
 // ---------------- native engine state ----------------
 // The native engine runs a packed-residency configuration
@@ -154,59 +183,37 @@ static int64_t sample_token(const float* logits, int n, int top_k, double top_p,
 }
 
 // ---------------- wav ----------------
-static void write_wav(const std::string& path, const float* audio, size_t n, int sr) {
-    std::ofstream f(path, std::ios::binary);
-    auto w32 = [&](uint32_t v) { f.write((char*)&v, 4); };
-    auto w16 = [&](uint16_t v) { f.write((char*)&v, 2); };
-    f.write("RIFF", 4); w32(36 + (uint32_t)n * 2); f.write("WAVE", 4);
-    f.write("fmt ", 4); w32(16); w16(1); w16(1); w32(sr); w32(sr * 2); w16(2); w16(16);
-    f.write("data", 4); w32((uint32_t)n * 2);
-    std::vector<int16_t> pcm(n);
+// The s16le conversion shared by the wav writer and the pcm
+// output format: clamp to [-1, 1], round to nearest.
+static std::vector<uint8_t> pcm16_bytes(const float* audio, size_t n) {
+    std::vector<uint8_t> out(n * 2);
     for (size_t i = 0; i < n; i++) {
         float x = std::max(-1.0f, std::min(1.0f, audio[i]));
-        pcm[i] = (int16_t)std::lrint(x * 32767.0f);
+        int16_t v = (int16_t)std::lrint(x * 32767.0f);
+        out[2 * i] = (uint8_t)(v & 0xFF);
+        out[2 * i + 1] = (uint8_t)((v >> 8) & 0xFF);
     }
-    f.write((char*)pcm.data(), (std::streamsize)n * 2);
+    return out;
 }
-
-// ---- minimal wav IO for the offline --deess-file verification mode ----
-static bool read_wav_any(const std::string& path, std::vector<float>& out, int& sr) {
-    auto buf = read_file(path);
-    if (buf.size() < 44 || memcmp(buf.data(), "RIFF", 4) != 0) return false;
-    uint16_t fmt = 0, chans = 0, bits = 0;
-    size_t pos = 12;
-    const uint8_t* data = nullptr;
-    size_t data_len = 0;
-    while (pos + 8 <= buf.size()) {
-        uint32_t csz = rd32(&buf[pos + 4]);
-        if (memcmp(&buf[pos], "fmt ", 4) == 0) {
-            fmt = rd16(&buf[pos + 8]); chans = rd16(&buf[pos + 10]);
-            sr = (int)rd32(&buf[pos + 12]); bits = rd16(&buf[pos + 22]);
-        } else if (memcmp(&buf[pos], "data", 4) == 0) {
-            data = &buf[pos + 8]; data_len = csz;
-        }
-        pos += 8 + csz + (csz & 1);
-    }
-    if (!data || chans == 0) return false;
-    if (fmt == 1 && bits == 16) {
-        size_t frames = data_len / 2 / chans;
-        out.resize(frames);
-        for (size_t i = 0; i < frames; i++) out[i] = (int16_t)rd16(data + (i * chans) * 2) / 32768.0f;
-    } else if (fmt == 3 && bits == 32) {
-        size_t frames = data_len / 4 / chans;
-        out.resize(frames);
-        for (size_t i = 0; i < frames; i++) { float v; memcpy(&v, data + (i * chans) * 4, 4); out[i] = v; }
-    } else return false;
-    return true;
+static std::vector<uint8_t> wav_bytes(const float* audio, size_t n, int sr) {
+    std::vector<uint8_t> out;
+    out.reserve(44 + n * 2);
+    auto put = [&](const void* p, size_t k) {
+        const uint8_t* b = (const uint8_t*)p;
+        out.insert(out.end(), b, b + k);
+    };
+    auto w32 = [&](uint32_t v) { uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)}; put(b, 4); };
+    auto w16 = [&](uint16_t v) { uint8_t b[2] = {(uint8_t)v, (uint8_t)(v >> 8)}; put(b, 2); };
+    put("RIFF", 4); w32(36 + (uint32_t)n * 2); put("WAVE", 4);
+    put("fmt ", 4); w32(16); w16(1); w16(1); w32(sr); w32(sr * 2); w16(2); w16(16);
+    put("data", 4); w32((uint32_t)n * 2);
+    auto pcm = pcm16_bytes(audio, n);
+    put(pcm.data(), pcm.size());
+    return out;
 }
-static void write_wav_f32(const std::string& path, const float* audio, size_t n, int sr) {
-    std::ofstream f(path, std::ios::binary);
-    auto w32 = [&](uint32_t v) { f.write((char*)&v, 4); };
-    auto w16 = [&](uint16_t v) { f.write((char*)&v, 2); };
-    f.write("RIFF", 4); w32(36 + (uint32_t)n * 4); f.write("WAVE", 4);
-    f.write("fmt ", 4); w32(16); w16(3); w16(1); w32(sr); w32(sr * 4); w16(4); w16(32);
-    f.write("data", 4); w32((uint32_t)n * 4);
-    f.write((const char*)audio, n * 4);
+static void write_wav(const std::string& path, const float* audio, size_t n, int sr) {
+    auto b = wav_bytes(audio, n, sr);
+    write_file(path, b.data(), b.size());
 }
 
 // Trim leading/trailing near-silence, each side capped (shell behavior: up to 1.3 s).
@@ -266,84 +273,151 @@ static bool contains_cjk(const std::string& s) {
     return false;
 }
 
-int main(int argc, char** argv) {
-    std::string root;  // --root is required (no baked-in default)
-    std::string outdir;
+// JSON writer matching the style of Go's json.MarshalIndent with
+// a one-space indent (sorted keys, via std::map): used to update
+// host/refpacks/index.json in `v2pp root` without disturbing the
+// entries that are already there.
+static void json_write_indented(std::string& out, const Json& j, int depth) {
+    auto pad = [&](int d) { out.append((size_t)d, ' '); };
+    switch (j.type) {
+        case Json::Null: out += "null"; break;
+        case Json::Bool: out += j.b ? "true" : "false"; break;
+        case Json::Num: {
+            if (j.num == std::trunc(j.num) && std::fabs(j.num) < 9e15)
+                out += std::to_string((long long)j.num);
+            else {
+                char b[32];
+                snprintf(b, sizeof b, "%.17g", j.num);
+                out += b;
+            }
+            break;
+        }
+        case Json::Str: out += "\"" + json_escape(j.str) + "\""; break;
+        case Json::Arr: {
+            if (j.arr.empty()) { out += "[]"; break; }
+            out += "[\n";
+            for (size_t i = 0; i < j.arr.size(); i++) {
+                if (i) out += ",\n";
+                pad(depth + 1);
+                json_write_indented(out, j.arr[i], depth + 1);
+            }
+            out += "\n";
+            pad(depth);
+            out += "]";
+            break;
+        }
+        case Json::Obj: {
+            if (j.obj.empty()) { out += "{}"; break; }
+            out += "{\n";
+            bool first = true;
+            for (auto& kv : j.obj) {
+                if (!first) out += ",\n";
+                first = false;
+                pad(depth + 1);
+                out += "\"" + json_escape(kv.first) + "\": ";
+                json_write_indented(out, kv.second, depth + 1);
+            }
+            out += "\n";
+            pad(depth);
+            out += "}";
+            break;
+        }
+    }
+}
+
+// ---------------- host ----------------
+
+struct HostOptions {
     int threads = 4;
     // Packed residency is the native engine's only GPT load path
     // (weights stay packed in per-graph pools, fused-dequant
-    // kernels; W4 only). --fp32-graphs selects the
+    // kernels; W4 only). fp32_graphs selects the
     // standard-precision load path instead.
-    bool fp32_graphs = false;  // --fp32-graphs: standard-precision load path (native engine)
-    bool fp16_weights = false;  // --fp16-weights: fp16 weight storage for the GPT plans (fp32 path only)
-    // The native engine is the only engine. GPT runs packed
-    // residency (W4) and vits packed residency by default, or the
-    // standard-precision fp32 graphs with --fp32-graphs.
-    for (int i = 1; i < argc; i++) {
-        std::string a = argv[i];
-        auto next = [&]() { return std::string(argv[++i]); };
-        if (a == "--root") root = next();
-        else if (a == "--outdir") outdir = next();
-        else if (a == "--threads") threads = std::stoi(next());
-        else if (a == "--fp32-graphs") fp32_graphs = true;
-        else if (a == "--fp16-weights") fp16_weights = true;
-        else if (a == "--g2p-stdin") { /* handled below */ }
-        else if (a == "--deess-file") { i += 2; /* handled below */ }
-        else { std::cerr << "unknown arg: " << a << "\n"; return 2; }
-    }
-    // Offline verification mode: --deess-file in.wav out.wav applies the
-    // deess2air output stage to a wav file (no models loaded).
-    for (int i = 1; i + 2 < argc; i++) {
-        if (std::string(argv[i]) == "--deess-file") {
-            std::vector<float> sig;
-            int fsr = 0;
-            if (!read_wav_any(argv[i + 1], sig, fsr)) { std::cerr << "deess-file: cannot read wav\n"; return 2; }
-            std::vector<float> out(sig.size());
-            deess::deess2air(sig.data(), sig.size(), fsr, out.data());
-            write_wav_f32(argv[i + 2], out.data(), out.size(), fsr);
-            std::cerr << "deess-file: " << sig.size() << " samples @ " << fsr << " Hz processed\n";
-            return 0;
-        }
-    }
-    bool g2p_stdin = false;
-    for (int i = 1; i < argc; i++) if (std::string(argv[i]) == "--g2p-stdin") g2p_stdin = true;
-    if (g2p_stdin) {
-        // Validation helper: one input line of text -> one JSON array of phone ids.
-        G2P g2p;
-        g2p.load(root + "/host/data");
-        eng2p::EngG2P eng_g2p;
-        bool eng_ready = load_eng_g2p(root, eng_g2p);
-        RefExtractor zh_ext;
-        bool zh_ready = false;
-        {
-            std::string err;
-            zh_ready = zh_ext.init_text(root + "/host/refextract", err);
-        }
-        std::string l;
-        while (std::getline(std::cin, l)) {
-            if (l.empty()) continue;
-            int fb = 0;
-            std::vector<int64_t> ids;
-            if (zh_ready && contains_cjk(l)) {
-                std::vector<float> bert;
-                zh_ext.frontend_zh(l, ids, bert);
-            } else {
-                ids = eng_ready ? eng_g2p.phones_to_ids(eng2p::u8_to_w(l))
-                                : g2p.text_to_ids("." + l, fb);
-            }
-            std::cout << "{\"ids\": [";
-            for (size_t i = 0; i < ids.size(); i++) { if (i) std::cout << ","; std::cout << ids[i]; }
-            std::cout << "], \"fallback\": " << fb << "}" << std::endl;
-        }
-        return 0;
-    }
-    if (outdir.empty()) { std::cerr << "--outdir required\n"; return 2; }
-    if (fp16_weights && !fp32_graphs) { std::cerr << "--fp16-weights requires --fp32-graphs\n"; return 2; }
+    bool fp32_graphs = false;   // standard-precision load path (native engine)
+    bool fp16_weights = false;  // fp16 weight storage for the GPT plans (fp32 path only)
+};
 
-    try {
+struct Request {
+    std::string text;
+    std::string tag = "neutral1";
+    std::string ref_wav;               // runtime reference: wav path ...
+    std::string ref_text;              // ... and its transcript
+    std::string ref_lang = "zh";       // "zh" | "en" ("english"/"chinese" also accepted)
+    bool ref_save = false;             // persist a runtime reference as a pack
+    int top_k = 20;
+    double top_p = 0.9;
+    double temperature = 0.85;
+    long long seed = 42;
+    bool greedy = false;
+    bool stream = false;
+    int64_t chunk_tokens = 25;
+    int64_t chunk_ctx = 8;
+    bool deess = true;
+    bool softclip = true;
+};
+
+struct Timing {
+    double g2p = 0, encoder = 0, first = 0, decode = 0, decode_per_step = 0;
+    double vits = 0, deess = 0, total = 0;
+    double first_audio_ms = -1;
+};
+
+struct Result {
+    bool ok = false;
+    std::string error;
+    // Final post-processed samples (deess -> silence trim ->
+    // softclip), 32 kHz mono: exactly what the wav writer emits.
+    std::vector<float> samples;
+    double duration_s = 0;
+    long long elapsed_ms = 0;
+    int steps = 0;
+    std::vector<int64_t> tokens;
+    std::string tag_used;
+    int g2p_fallback = 0;
+    Timing timing;
+    bool deess_applied = false, softclip_applied = false, streamed = false;
+    int chunks = 0;
+    deess::LevelStats levels;
+    double rss_mb = 0;
+    std::vector<std::string> notes;
+};
+
+// Invoked per decoded chunk when streaming, with the raw vits
+// output (pre output-chain) of that chunk.
+using ChunkSink = std::function<void(const float* samples, size_t n, int chunk_index)>;
+
+struct Host {
+    std::string root;
+    NativeHost fh;
+    G2P g2p;
+    eng2p::EngG2P eng_g2p;
+    bool eng_ready = false;
+    Json index_doc;
+    // Sidecar index for runtime-extracted packs saved with
+    // ref_save: tag -> {file, audio, text}. Kept apart from
+    // index.json so the host never rewrites it.
+    struct RtIndexEntry { std::string file, audio, text; };
+    std::map<std::string, RtIndexEntry> rt_index;
+    std::map<std::string, std::map<std::string, RpkTensor>> refcache;
+    // Runtime-extracted references: lazily initialized on the
+    // first ref_wav request; results share the pack cache under
+    // an "rt:<hash>" key.
+    RefExtractor rt_ext;
+    bool rt_ext_ready = false, rt_ext_failed = false;
+    // Chinese target text: a text-side extractor (Chinese
+    // G2P + RoBERTa), lazily initialized on the first
+    // request whose text contains CJK.
+    RefExtractor zh_ext;
+    bool zh_ext_tried = false, zh_ext_ready = false;
+    std::set<std::string> rt_saved;
+
+    void load(const std::string& root_, const HostOptions& opts) {
+        root = root_;
+        if (opts.fp16_weights && !opts.fp32_graphs)
+            throw std::runtime_error("--fp16-weights requires --fp32-graphs");
         auto t_boot = Clock::now();
         Json man, man_hybrid;
-        if (!fp32_graphs) {
+        if (!opts.fp32_graphs) {
             man = JsonParser(read_text(root + "/wo-packs/manifest.json")).parse();
             man_hybrid = JsonParser(read_text(root + "/wo-packs/manifest_vits_w4hybrid.json")).parse();
         }
@@ -352,12 +426,11 @@ int main(int argc, char** argv) {
         // Packed GPT state: one descriptor pool per graph, all
         // backed by ONE content-addressed BlobStore (packed_core.h).
         cpu::log_features("host");
-        std::cerr << "[load] threads=" << threads << "\n";
+        std::cerr << "[load] threads=" << opts.threads << "\n";
         // ---- native engine load ----
-        NativeHost fh;
         {
-            packed::set_kernel_threads(threads);
-            if (fp32_graphs) {
+            packed::set_kernel_threads(opts.threads);
+            if (opts.fp32_graphs) {
                 // Standard-precision path: compile the raw fp32 graphs
                 // from <root>/graphs-fp32/ (the stage decoder file holds
                 // the logits variant; see DESIGN.md). No packs, no
@@ -365,7 +438,7 @@ int main(int argc, char** argv) {
                 auto compile = [&](const std::string& path, const std::string& label, bool f16 = false) {
                     auto t0 = Clock::now();
                     onnxm::Graph g = onnxm::load_model(path);
-                    auto p = nativeeng::Plan::compile(g, label, f16 && fp16_weights);
+                    auto p = nativeeng::Plan::compile(g, label, f16 && opts.fp16_weights);
                     std::cerr << "[load] native plan " << label << " compiled in " << (int)ms_since(t0)
                               << " ms, " << p->step_count() << " steps; rss " << rss_kb() / 1024 << " MB\n";
                     return p;
@@ -419,19 +492,12 @@ int main(int argc, char** argv) {
             }  // fp32_graphs / packed load paths
         }
 
-        G2P g2p;
         g2p.load(root + "/host/data");
-        eng2p::EngG2P eng_g2p;
-        bool eng_ready = load_eng_g2p(root, eng_g2p);
+        eng_ready = load_eng_g2p(root, eng_g2p);
         if (!eng_ready)
             std::cerr << "[load] english assets not found under host/refextract/eng; "
                          "target text uses the legacy g2p\n";
-        Json index_doc = JsonParser(read_text(root + "/host/refpacks/index.json")).parse();
-        // Sidecar index for runtime-extracted packs saved with
-        // "ref_save": tag -> {file, audio, text}. Kept apart
-        // from index.json so the host never rewrites it.
-        struct RtIndexEntry { std::string file, audio, text; };
-        std::map<std::string, RtIndexEntry> rt_index;
+        index_doc = JsonParser(read_text(root + "/host/refpacks/index.json")).parse();
         {
             std::ifstream f(root + "/host/refpacks/rt_index.json");
             if (f) {
@@ -449,529 +515,1033 @@ int main(int argc, char** argv) {
                     }
             }
         }
-        auto find_tag_file = [&](const std::string& tag) -> std::string {
-            if (const Json* node = index_doc.find(tag)) return node->find("file")->as_str();
-            auto it = rt_index.find(tag);
-            return it == rt_index.end() ? "" : it->second.file;
-        };
-        auto persist_rt_index = [&]() {
-            auto esc = [](const std::string& s) {
-                std::string o;
-                for (char c : s) {
-                    if (c == '"' || c == '\\') { o += '\\'; o += c; }
-                    else if ((uint8_t)c < 0x20) { char b[8]; snprintf(b, 8, "\\u%04x", c); o += b; }
-                    else o += c;
-                }
-                return o;
-            };
-            std::string out = "{\n";
-            bool first = true;
-            for (auto& kv : rt_index) {
-                if (!first) out += ",\n";
-                first = false;
-                out += " \"" + esc(kv.first) + "\": {\"file\": \"" + esc(kv.second.file) +
-                       "\", \"audio\": \"" + esc(kv.second.audio) + "\", \"text\": \"" +
-                       esc(kv.second.text) + "\"}";
-            }
-            out += "\n}\n";
-            write_file(root + "/host/refpacks/rt_index.json", (const uint8_t*)out.data(), out.size());
-        };
         std::cerr << "[load] g2p + refpack index ready (" << rt_index.size()
                   << " saved runtime refs); boot " << (int)ms_since(t_boot) << " ms; rss " << rss_kb() / 1024 << " MB\n";
+    }
 
-        std::map<std::string, std::map<std::string, RpkTensor>> refcache;
-        auto get_ref = [&](const std::string& tag) -> const std::map<std::string, RpkTensor>& {
-            auto it = refcache.find(tag);
-            if (it != refcache.end()) return it->second;
-            std::string file = find_tag_file(tag);
-            if (file.empty()) throw std::runtime_error("tag not in index: " + tag);
-            auto rp = load_rpk(root + "/host/refpacks/" + file);
-            refcache[tag] = std::move(rp);
-            return refcache[tag];
+    std::string find_tag_file(const std::string& tag) {
+        if (const Json* node = index_doc.find(tag)) return node->find("file")->as_str();
+        auto it = rt_index.find(tag);
+        return it == rt_index.end() ? "" : it->second.file;
+    }
+
+    void persist_rt_index() {
+        auto esc = [](const std::string& s) {
+            std::string o;
+            for (char c : s) {
+                if (c == '"' || c == '\\') { o += '\\'; o += c; }
+                else if ((uint8_t)c < 0x20) { char b[8]; snprintf(b, 8, "\\u%04x", c); o += b; }
+                else o += c;
+            }
+            return o;
         };
+        std::string out = "{\n";
+        bool first = true;
+        for (auto& kv : rt_index) {
+            if (!first) out += ",\n";
+            first = false;
+            out += " \"" + esc(kv.first) + "\": {\"file\": \"" + esc(kv.second.file) +
+                   "\", \"audio\": \"" + esc(kv.second.audio) + "\", \"text\": \"" +
+                   esc(kv.second.text) + "\"}";
+        }
+        out += "\n}\n";
+        write_file(root + "/host/refpacks/rt_index.json", (const uint8_t*)out.data(), out.size());
+    }
 
-        // Runtime-extracted references (M3-3d): lazily
-        // initialized on the first ref_wav request; results
-        // share the pack cache under an "rt:<hash>" key.
-        RefExtractor rt_ext;
-        bool rt_ext_ready = false, rt_ext_failed = false;
-        // Chinese target text: a text-side extractor (Chinese
-        // G2P + RoBERTa), lazily initialized on the first
-        // request whose text contains CJK.
-        RefExtractor zh_ext;
-        bool zh_ext_tried = false, zh_ext_ready = false;
-        std::set<std::string> rt_saved;
-        auto get_ref_rt = [&](const std::string& wav, const std::string& ptext, bool save,
-                              const std::string& lang)
-            -> const std::map<std::string, RpkTensor>& {
-            auto wb = read_file(wav);
-            uint64_t h = 1469598103934665603ULL;
-            auto mix = [&](const uint8_t* p, size_t n) {
-                for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
-            };
-            mix(wb.data(), wb.size());
-            mix((const uint8_t*)ptext.data(), ptext.size());
-            mix((const uint8_t*)lang.data(), lang.size());
-            char key[40];
-            snprintf(key, sizeof key, "rt:%016llx", (unsigned long long)h);
-            auto it = refcache.find(key);
-            if (it == refcache.end()) {
-                if (!rt_ext_ready) {
-                    if (rt_ext_failed) throw std::runtime_error("runtime reference extraction unavailable");
-                    std::string err;
-                    if (!rt_ext.init(root + "/host/refextract", err)) {
-                        rt_ext_failed = true;
-                        throw std::runtime_error("refextract init: " + err);
-                    }
-                    rt_ext_ready = true;
+    const std::map<std::string, RpkTensor>& get_ref(const std::string& tag) {
+        auto it = refcache.find(tag);
+        if (it != refcache.end()) return it->second;
+        std::string file = find_tag_file(tag);
+        if (file.empty()) throw std::runtime_error("tag not in index: " + tag);
+        auto rp = load_rpk(root + "/host/refpacks/" + file);
+        refcache[tag] = std::move(rp);
+        return refcache[tag];
+    }
+
+    const std::map<std::string, RpkTensor>& get_ref_rt(const std::string& wav, const std::string& ptext,
+                                                       bool save, const std::string& lang) {
+        auto wb = read_file(wav);
+        std::string key = "rt:" + ref_content_hex(wb.data(), wb.size(), ptext, lang);
+        auto it = refcache.find(key);
+        if (it == refcache.end()) {
+            if (!rt_ext_ready) {
+                if (rt_ext_failed) throw std::runtime_error("runtime reference extraction unavailable");
+                std::string err;
+                if (!rt_ext.init(root + "/host/refextract", err)) {
+                    rt_ext_failed = true;
+                    throw std::runtime_error("refextract init: " + err);
                 }
-                auto t0 = Clock::now();
-                auto tensors = rt_ext.extract(wav, ptext, lang);
-                std::cerr << "[ref] runtime reference " << key << " extracted in " << (int)ms_since(t0)
-                          << " ms; rss " << rss_kb() / 1024 << " MB\n";
-                refcache[key] = std::move(tensors);
-                it = refcache.find(key);
+                rt_ext_ready = true;
             }
-            if (save && !rt_saved.count(key)) {
-                std::string file = std::string(key + 3) + ".rpk";  // strip "rt:"
-                write_rpk(root + "/host/refpacks/" + file, it->second);
-                RtIndexEntry e;
-                e.file = file;
-                e.audio = wav.substr(wav.find_last_of('/') + 1);
-                e.text = ptext;
-                rt_index[key] = e;
-                persist_rt_index();
-                rt_saved.insert(key);
-                std::cerr << "[ref] saved runtime reference as pack " << file << " (tag " << key << ")\n";
-            }
-            return it->second;
-        };
+            auto t0 = Clock::now();
+            auto tensors = rt_ext.extract(wav, ptext, lang);
+            std::cerr << "[ref] runtime reference " << key << " extracted in " << (int)ms_since(t0)
+                      << " ms; rss " << rss_kb() / 1024 << " MB\n";
+            refcache[key] = std::move(tensors);
+            it = refcache.find(key);
+        }
+        if (save && !rt_saved.count(key)) {
+            std::string file = key.substr(3) + ".rpk";  // strip "rt:"
+            write_rpk(root + "/host/refpacks/" + file, it->second);
+            RtIndexEntry e;
+            e.file = file;
+            e.audio = wav.substr(wav.find_last_of('/') + 1);
+            e.text = ptext;
+            rt_index[key] = e;
+            persist_rt_index();
+            rt_saved.insert(key);
+            std::cerr << "[ref] saved runtime reference as pack " << file << " (tag " << key << ")\n";
+        }
+        return it->second;
+    }
 
+    void report_arenas() {
+        if (!fh.enc) return;
+        auto mb = [](size_t b) { return b / 1048576.0; };
+        std::cerr << "[native] final arenas MB: enc " << mb(fh.enc->arena_bytes()) << ", first "
+                  << mb(fh.first->arena_bytes()) << ", stage_a " << mb(fh.stage_a->arena_bytes())
+                  << ", stage_b " << mb(fh.stage_b->arena_bytes()) << ", vits "
+                  << mb(fh.vits->arena_bytes()) << "; rss " << rss_kb() / 1024 << " MB\n";
+    }
+
+    Result synthesize(const Request& rq, const ChunkSink& sink = nullptr) {
+        Result res;
         const int SR = 32000, EOS_ID = 1024, VOCAB = 1025, MAX_STEPS = 500;
-        std::string line;
-        long req_no = 0;
-        while (std::getline(std::cin, line)) {
-            if (line.empty()) continue;
-            req_no++;
-            auto t_req = Clock::now();
-            try {
-                Json r = JsonParser(line).parse();
-                auto getstr = [&](const char* k, const std::string& d) { const Json* j = r.find(k); return j ? j->as_str(d) : d; };
-                auto getnum = [&](const char* k, double d) { const Json* j = r.find(k); return j ? j->as_num(d) : d; };
-                std::string text = getstr("text", "");
-                std::string tag = getstr("tag", "neutral1");
-                std::string ref_wav = getstr("ref_wav", "");
-                std::string ref_text = getstr("ref_text", "");
-                int top_k = (int)getnum("top_k", 20);
-                double top_p = getnum("top_p", 0.9);
-                double temperature = getnum("temperature", 0.85);
-                long long seed = (long long)getnum("seed", 42);
-                const Json* gj = r.find("greedy");
-                bool greedy = gj && gj->type == Json::Bool && gj->b;
-                std::vector<std::string> notes;
-                const Json* rsj = r.find("ref_save");
-                bool ref_save = rsj && rsj->type == Json::Bool && rsj->b;
-                const std::map<std::string, RpkTensor>* refp = nullptr;
-                std::string tag_used = tag;
-                if (!ref_wav.empty()) {
-                    std::string ref_lang = getstr("ref_lang", "zh");
-                    if (ref_lang == "english") ref_lang = "en";
-                    else if (ref_lang == "chinese") ref_lang = "zh";
-                    if (ref_lang != "zh" && ref_lang != "en")
-                        throw std::runtime_error("unsupported ref_lang: " + ref_lang);
-                    refp = &get_ref_rt(ref_wav, ref_text, ref_save, ref_lang);
-                    tag_used = "(runtime)";
-                    notes.push_back("runtime-extracted reference from " + ref_wav +
-                                    (ref_save ? ", saved as a pack" : ""));
-                } else {
-                    if (find_tag_file(tag).empty()) { tag_used = "neutral1"; notes.push_back("tag '" + tag + "' missing, fell back to neutral1"); }
-                    refp = &get_ref(tag_used);
-                }
-                const auto& ref = *refp;
-
-                // ---- Target text frontend: Chinese text
-                // takes the Chinese chain (phones + RoBERTa
-                // features); English takes the full English
-                // chain when its assets are present, else the
-                // legacy frontend (shell behavior: prepend
-                // "."). BERT features are zeros outside the
-                // Chinese chain; upstream has none there. ----
-                auto t0 = Clock::now();
-                int fb = 0;
-                std::vector<int64_t> text_ids;
-                std::vector<float> text_bert;
-                bool want_zh = contains_cjk(text);
-                if (want_zh && !zh_ext_tried) {
-                    zh_ext_tried = true;
-                    std::string err;
-                    zh_ext_ready = zh_ext.init_text(root + "/host/refextract", err);
-                    if (!zh_ext_ready)
-                        notes.push_back("chinese frontend unavailable (" + err + "); legacy g2p used");
-                }
-                if (want_zh && zh_ext_ready) {
-                    zh_ext.frontend_zh(text, text_ids, text_bert);
-                } else {
-                    if (!eng_ready && !want_zh)
-                        notes.push_back("english frontend unavailable; legacy g2p used");
-                    text_ids = eng_ready ? eng_g2p.phones_to_ids(eng2p::u8_to_w(text))
-                                         : g2p.text_to_ids("." + text, fb);
-                    text_bert.assign(text_ids.size() * 1024, 0.0f);
-                }
-                double t_g2p = ms_since(t0);
-                int64_t L = text_ids.size();
-                const auto& ref_seq = ref.at("ref_seq");
-                const auto& ref_bert = ref.at("ref_bert");
-                const auto& ssl = ref.at("ssl_content");
-
-                // ---- GPT encoder ----
-                t0 = Clock::now();
-                std::map<std::string, nativeeng::Tensor> fenc_out;
-                int64_t plen = 0;
-                {
-                    std::map<std::string, nativeeng::Tensor> ein;
-                    ein.emplace("ref_seq", ft_from_rpk(ref_seq));
-                    nativeeng::Tensor tt; tt.dtype = 7; tt.data = (const uint8_t*)text_ids.data(); tt.shape = {1, L};
-                    ein.emplace("text_seq", tt);
-                    ein.emplace("ref_bert", ft_from_rpk(ref_bert));
-                    nativeeng::Tensor tb; tb.dtype = 1; tb.data = (const uint8_t*)text_bert.data(); tb.shape = {L, 1024};
-                    ein.emplace("text_bert", tb);
-                    ein.emplace("ssl_content", ft_from_rpk(ssl));
-                    fenc_out = fh.enc->run(ein);
-                    plen = fenc_out.at("prompts").shape[1];
-                }
-                double t_enc = ms_since(t0);
-
-                // ---- first stage + decode loop ----
-                std::vector<int64_t> gen;
-                int steps = 0;
-                double t_first = 0, t_dec = 0;
-                {
-                    // Name-bound protocol on native plans (same as
-                    // tf_check): stage state ping-pongs between
-                    // two Plan instances so the previous step's outputs
-                    // feed back as inputs without copies.
-                    t0 = Clock::now();
-                    std::map<std::string, nativeeng::Tensor> fin;
-                    fin.emplace("x", fenc_out.at("x"));
-                    fin.emplace("prompts", fenc_out.at("prompts"));
-                    auto fstate = fh.first->run(fin);
-                    t_first = ms_since(t0);
-                    fh.enc->release_arena();  // x/prompts were consumed by the first run
-                    {
-                        auto& y0 = fstate.at("y");
-                        const int64_t* yd = (const int64_t*)y0.data;
-                        gen.push_back(yd[y0.shape[1] - 1]);
-                    }
-                    t0 = Clock::now();
-                    std::mt19937_64 rng((uint64_t)seed);
-                    // Indexed decode: per-plan slot permutations
-                    // (built once) replace the per-step name maps.
-                    // first_out -> stage_in renames y->iy,
-                    // y_emb->iy_emb, present_*->past_*; stage outputs
-                    // feed the other stage plan the same way.
-                    auto slot_of = [](const std::vector<std::string>& names, const std::string& n) {
-                        for (size_t i = 0; i < names.size(); i++)
-                            if (names[i] == n) return (int)i;
-                        return -1;
-                    };
-                    auto feed_perm = [&](const std::vector<std::string>& src_out,
-                                         const std::vector<std::string>& dst_in) {
-                        std::vector<int> perm(dst_in.size(), -1);
-                        for (size_t i = 0; i < dst_in.size(); i++) {
-                            const std::string& dn = dst_in[i];
-                            std::string sn = dn;
-                            if (dn == "iy") sn = "y";
-                            else if (dn == "iy_emb") sn = "y_emb";
-                            else if (dn.rfind("past_k_", 0) == 0) sn = "present_k_" + dn.substr(7);
-                            else if (dn.rfind("past_v_", 0) == 0) sn = "present_v_" + dn.substr(7);
-                            perm[i] = slot_of(src_out, sn);
-                            if (perm[i] < 0) throw std::runtime_error("stage feed: no source for " + dn);
-                        }
-                        return perm;
-                    };
-                    // Stateful KV: one shared cache for both stage
-                    // plans, fresh per request. The first stage run
-                    // receives the real past tensors (copied in);
-                    // later runs pass them as missing and the plans
-                    // read/append the cache buffers directly.
-                    static const bool use_kv = std::getenv("V2PP_NO_KV") == nullptr;
-                    auto kvc = use_kv ? nativeeng::make_kv_cache() : nullptr;
-                    if (kvc) {
-                        fh.stage_a->set_kv_cache(kvc);
-                        fh.stage_b->set_kv_cache(kvc);
-                    }
-                    auto past_mask_of = [](const std::vector<std::string>& names) {
-                        std::vector<char> m(names.size(), 0);
-                        for (size_t i = 0; i < names.size(); i++)
-                            m[i] = names[i].rfind("past_", 0) == 0;
-                        return m;
-                    };
-                    const auto& a_in = fh.stage_a->input_names();
-                    const auto& b_in = fh.stage_b->input_names();
-                    std::vector<char> past_mask_a = past_mask_of(a_in);
-                    std::vector<char> past_mask_b = past_mask_of(b_in);
-                    const auto& a_out = fh.stage_a->output_names();
-                    const auto& b_out = fh.stage_b->output_names();
-                    std::vector<int> perm_first_a = feed_perm(fh.first->output_names(), a_in);
-                    std::vector<int> perm_ab = feed_perm(a_out, b_in);
-                    std::vector<int> perm_ba = feed_perm(b_out, a_in);
-                    int y_slot_a = slot_of(a_out, "y"), y_slot_b = slot_of(b_out, "y");
-                    int lg_slot_a = slot_of(a_out, "logits_penalized");
-                    int lg_slot_b = slot_of(b_out, "logits_penalized");
-                    if (y_slot_a < 0 || y_slot_b < 0 || lg_slot_a < 0 || lg_slot_b < 0)
-                        throw std::runtime_error("stage outputs missing y/logits_penalized");
-                    std::vector<nativeeng::Tensor> state(a_in.size());
-                    {
-                        // fstate is in fh.first's output order.
-                        const auto& fo = fh.first->output_names();
-                        std::vector<nativeeng::Tensor> fvec(fo.size());
-                        for (size_t i = 0; i < fo.size(); i++) fvec[i] = fstate.at(fo[i]);
-                        for (size_t i = 0; i < state.size(); i++) state[i] = fvec[perm_first_a[i]];
-                    }
-                    bool use_a = true;
-                    while (gen.back() != EOS_ID && steps < MAX_STEPS) {
-                        std::vector<nativeeng::Tensor> out =
-                            (use_a ? fh.stage_a : fh.stage_b)->run_vec(state);
-                        steps++;
-                        const auto& lg = out[use_a ? lg_slot_a : lg_slot_b];
-                        const float* logits = (const float*)lg.data;
-                        size_t lnum = (size_t)lg.numel();
-                        const float* last_row = logits + (lnum - VOCAB);
-                        int64_t nxt = sample_token(last_row, VOCAB, top_k, top_p, temperature, rng, greedy);
-                        auto& yv = out[use_a ? y_slot_a : y_slot_b];
-                        int64_t* yd = (int64_t*)yv.data;
-                        yd[yv.shape[1] - 1] = nxt;
-                        gen.push_back(nxt);
-                        const std::vector<int>& perm = use_a ? perm_ab : perm_ba;
-                        const std::vector<char>& pmask = use_a ? past_mask_b : past_mask_a;
-                        state.assign(perm.size(), nativeeng::Tensor{});
-                        for (size_t i = 0; i < perm.size(); i++)
-                            state[i] = (use_kv && pmask[i]) ? nativeeng::Tensor{} : out[perm[i]];
-                        use_a = !use_a;
-                    }
-                    t_dec = ms_since(t0);
-                    fh.first->release_arena();  // stage plans own the live state now
-                }
-
-                // pred_semantic = tokens before first EOS
-                std::vector<int64_t> pred;
-                for (auto tk : gen) { if (tk >= EOS_ID) break; pred.push_back(tk); }
-                if (pred.empty()) throw std::runtime_error("empty semantic sequence");
-
-                // Streaming (native engine, packed vits only):
-                // "stream": true runs the vits front once for the
-                // latent z, then synthesizes the purely convolutional
-                // decoder (split graphs, tools/split_vits.py) in
-                // chunks of chunk_tokens tokens, each chunk appended
-                // to reqNNN.pcm (s16le raw vits output, pre
-                // output-chain) as it lands, with one JSON line per
-                // chunk on stdout. Slicing the semantic input itself
-                // is unsound (the front aligns text and semantic
-                // globally), but the decoder is exactly local:
-                // chunk_ctx tokens of latent context on both sides
-                // (16 frames at the default) reproduce the one-shot
-                // audio bit-exactly (vits_slice_check). The final WAV
-                // still goes through the normal output chain, built
-                // from the concatenated chunk audio.
-                const Json* stj = r.find("stream");
-                bool want_stream = stj && stj->type == Json::Bool && stj->b;
-                const Json* ctj = r.find("chunk_tokens");
-                int64_t chunk_tokens = ctj ? (int64_t)ctj->as_num(25) : 25;
-                const Json* ccj = r.find("chunk_ctx");
-                int64_t chunk_ctx = ccj ? (int64_t)ccj->as_num(8) : 8;
-                if (chunk_tokens < 1) chunk_tokens = 25;
-                if (chunk_ctx < 0) chunk_ctx = 0;
-                bool streamed = false;
-                double first_audio_ms = -1;
-                int n_chunks = 0;
-
-                // ---- vits ----
-                t0 = Clock::now();
-                std::vector<float> audio_free;
-                const float* audio = nullptr;
-                size_t n_audio = 0;
-                {
-                    auto make_vits_feed = [&]() {
-                        std::map<std::string, nativeeng::Tensor> vin;
-                        nativeeng::Tensor vt; vt.dtype = 7; vt.data = (const uint8_t*)text_ids.data(); vt.shape = {1, L};
-                        vin.emplace("text_seq", vt);
-                        nativeeng::Tensor vp; vp.dtype = 7; vp.data = (const uint8_t*)pred.data(); vp.shape = {1, 1, (int64_t)pred.size()};
-                        vin.emplace("pred_semantic", vp);
-                        vin.emplace("ge", ft_from_rpk(ref.at("ge")));
-                        vin.emplace("ge_advanced", ft_from_rpk(ref.at("ge_advanced")));
-                        return vin;
-                    };
-                    auto run_vits_full = [&]() {
-                        auto vout_f = fh.vits->run(make_vits_feed());
-                        std::vector<float> out = ft_to_vec(vout_f.at("audio"));
-                        fh.vits->release_arena();  // audio is copied out; drop the vits peak
-                        return out;
-                    };
-                    const int64_t T = (int64_t)pred.size();
-                    if (want_stream && fh.vits_split && T > chunk_tokens) {
-                        try {
-                            if (!fh.vits_front) {
-                                fh.vits_front = compile_plan_file(root + "/host/packed_graphs/vits_front.onnx", "vits_front");
-                                fh.vits_front->set_packed_lookup(fh.pool_v->lookup());
-                                fh.vits_dec = compile_plan_file(root + "/host/packed_graphs/vits_dec.onnx", "vits_dec");
-                                fh.vits_dec->set_packed_lookup(fh.pool_v->lookup());
-                            }
-                            const std::string ZN = "/vq_model/Mul_2_output_0";
-                            auto fout = fh.vits_front->run(make_vits_feed());
-                            const nativeeng::Tensor& zt = fout.at(ZN);
-                            if (zt.dtype != 1 || zt.shape.size() != 3)
-                                throw std::runtime_error("vits front: unexpected latent shape");
-                            const int64_t C = zt.shape[1], F = zt.shape[2];
-                            std::vector<float> z = ft_to_vec(zt);
-                            fh.vits_front->release_arena();
-                            if (F % T) throw std::runtime_error("vits front: latent frames not a multiple of tokens");
-                            const int64_t fpt = F / T;              // latent frames per token (2)
-                            const int64_t spf = 1280 / fpt;         // samples per latent frame (640)
-                            const int64_t chunk_f = chunk_tokens * fpt;
-                            const int64_t ctx_f = chunk_ctx * fpt;
-                            char pcmname[64];
-                            snprintf(pcmname, 64, "req%03ld.pcm", req_no);
-                            std::string pcmpath = outdir + "/" + pcmname;
-                            std::ofstream pcm(pcmpath, std::ios::binary);
-                            if (!pcm) throw std::runtime_error("cannot open stream file " + pcmpath);
-                            audio_free.reserve((size_t)T * 1280);
-                            std::vector<int16_t> s16;
-                            std::vector<float> zslice;
-                            for (int64_t s = 0; s < F; s += chunk_f) {
-                                int64_t e = std::min(F, s + chunk_f);
-                                int64_t cs = std::max<int64_t>(0, s - ctx_f);
-                                int64_t ce = std::min(F, e + ctx_f);
-                                // z is [1, C, F] channel-major: a frame
-                                // slice is a per-channel row copy.
-                                zslice.assign((size_t)(ce - cs) * C, 0);
-                                for (int64_t c = 0; c < C; c++)
-                                    std::copy(z.begin() + (size_t)c * F + cs, z.begin() + (size_t)c * F + ce,
-                                              zslice.begin() + (size_t)c * (ce - cs));
-                                std::map<std::string, nativeeng::Tensor> din;
-                                nativeeng::Tensor zv; zv.dtype = 1; zv.data = (const uint8_t*)zslice.data(); zv.shape = {1, C, ce - cs};
-                                din.emplace(ZN, zv);
-                                din.emplace("ge", ft_from_rpk(ref.at("ge")));
-                                auto dout = fh.vits_dec->run(din);
-                                std::vector<float> raw = ft_to_vec(dout.at("audio"));
-                                fh.vits_dec->release_arena();
-                                size_t off = (size_t)(s - cs) * spf;
-                                size_t len = (size_t)(e - s) * spf;
-                                if (raw.size() != (size_t)(ce - cs) * spf)
-                                    throw std::runtime_error("vits dec chunk length off the spf mapping");
-                                s16.resize(len);
-                                for (size_t i = 0; i < len; i++) {
-                                    double v = raw[off + i];
-                                    if (v > 1.0) v = 1.0; else if (v < -1.0) v = -1.0;
-                                    s16[i] = (int16_t)std::lrint(v * 32767.0);
-                                }
-                                pcm.write((const char*)s16.data(), (std::streamsize)(len * 2));
-                                pcm.flush();
-                                audio_free.insert(audio_free.end(), raw.begin() + off, raw.begin() + off + len);
-                                n_chunks++;
-                                if (first_audio_ms < 0) first_audio_ms = ms_since(t_req);
-                                std::cout << "{\"chunk\": " << (n_chunks - 1) << ", \"file\": \"" << pcmpath
-                                          << "\", \"samples_total\": " << audio_free.size()
-                                          << ", \"elapsed_ms\": " << (long long)ms_since(t_req) << "}" << std::endl;
-                            }
-                            streamed = true;
-                        } catch (const std::exception& e) {
-                            notes.push_back(std::string("stream failed, one-shot used: ") + e.what());
-                            audio_free.clear();
-                            n_chunks = 0;
-                            first_audio_ms = -1;
-                        }
-                    }
-                    if (!streamed) {
-                        if (want_stream && !fh.vits_split)
-                            notes.push_back("stream not used: split vits graphs only exist on the packed native path");
-                        else if (want_stream && T <= chunk_tokens)
-                            notes.push_back("stream not used: sequence fits one chunk");
-                        audio_free = run_vits_full();
-                    }
-                    audio = audio_free.data();
-                    n_audio = audio_free.size();
-                }
-                double t_vits = ms_since(t0);
-
-                // Output stage: deess2air before silence trimming.
-                // Per-request field "deess" (default true) toggles it.
-                const Json* dj = r.find("deess");
-                bool use_deess = !(dj && dj->type == Json::Bool && !dj->b);
-                std::vector<float> processed;
-                const float* audio_out = audio;
-                double t_deess = 0;
-                if (use_deess) {
-                    processed.assign(audio, audio + n_audio);
-                    auto td = Clock::now();
-                    deess::deess2air(processed.data(), n_audio, SR, processed.data());
-                    t_deess = ms_since(td);
-                    audio_out = processed.data();
-                }
-
-                auto [lo, hi] = trim_range(audio_out, n_audio, 1.3, SR);
-
-                // Final stage (chain amendment): tanh soft clip on the trimmed
-                // segment, RMS-preserving; per sentence, no carried state.
-                // Request field "softclip" (default true) toggles it for A/B.
-                const Json* sj = r.find("softclip");
-                bool use_softclip = !(sj && sj->type == Json::Bool && !sj->b);
-                std::vector<float> seg(audio_out + lo, audio_out + hi);
-                deess::LevelStats lv{};
-                if (use_softclip) {
-                    lv = deess::softclip(seg.data(), seg.size());
-                } else if (!seg.empty()) {
-                    double pk = 0, acc = 0;
-                    for (float v : seg) { double a = std::fabs((double)v); if (a > pk) pk = a; acc += (double)v * v; }
-                    lv.peak_in = lv.peak_out = pk;
-                    lv.rms_in = lv.rms_out = std::sqrt(acc / (double)seg.size());
-                }
-                auto crest_db = [](double pk, double rms) { return rms > 0 ? 20.0 * std::log10(pk / rms) : 0.0; };
-                auto rms_db = [](double rms) { return rms > 0 ? 20.0 * std::log10(rms) : -120.0; };
-
-                char fname[64];
-                snprintf(fname, 64, "req%03ld.wav", req_no);
-                std::string fpath = outdir + "/" + fname;
-                write_wav(fpath, seg.data(), seg.size(), SR);
-
-                std::ostringstream os;
-                os << "{\"file\": \"" << fpath << "\", \"duration_s\": " << (hi - lo) / (double)SR
-                   << ", \"elapsed_ms\": " << (long long)ms_since(t_req)
-                   << ", \"steps\": " << steps << ", \"tokens\": [";
-                for (size_t i = 0; i < gen.size(); i++) { if (i) os << ","; os << gen[i]; }
-                os << "], \"tag_used\": \"" << tag_used << "\", \"g2p_fallback\": " << fb
-                   << ", \"timing_ms\": {\"g2p\": " << t_g2p << ", \"encoder\": " << t_enc
-                   << ", \"first\": " << t_first << ", \"decode\": " << t_dec
-                   << ", \"decode_per_step\": " << (steps ? t_dec / steps : 0) << ", \"vits\": " << t_vits
-                   << ", \"deess\": " << t_deess
-                   << ", \"total\": " << ms_since(t_req) << "}, \"deess_applied\": " << (use_deess ? "true" : "false")
-                   << ", \"streamed\": " << (streamed ? "true" : "false")
-                   << ", \"first_audio_ms\": " << (long long)first_audio_ms
-                   << ", \"chunks\": " << n_chunks
-                   << ", \"softclip_applied\": " << (use_softclip ? "true" : "false")
-                   << ", \"levels\": {\"peak_in\": " << lv.peak_in << ", \"peak_out\": " << lv.peak_out
-                   << ", \"rms_in_db\": " << rms_db(lv.rms_in) << ", \"rms_out_db\": " << rms_db(lv.rms_out)
-                   << ", \"crest_in_db\": " << crest_db(lv.peak_in, lv.rms_in)
-                   << ", \"crest_out_db\": " << crest_db(lv.peak_out, lv.rms_out)
-                   << ", \"drive\": " << lv.drive << "}"
-                   << ", \"rss_mb\": " << rss_kb() / 1024.0
-                   << ", \"notes\": [";
-                for (size_t i = 0; i < notes.size(); i++) { if (i) os << ", "; os << "\"" << json_escape(notes[i]) << "\""; }
-                os << "]}";
-                std::cout << os.str() << std::endl;
-            } catch (const std::exception& e) {
-                std::cout << "{\"error\": \"" << json_escape(e.what()) << "\"}" << std::endl;
+        auto t_req = Clock::now();
+        try {
+            std::string text = rq.text;
+            std::string tag = rq.tag;
+            std::string ref_wav = rq.ref_wav;
+            std::string ref_text = rq.ref_text;
+            int top_k = rq.top_k;
+            double top_p = rq.top_p;
+            double temperature = rq.temperature;
+            long long seed = rq.seed;
+            bool greedy = rq.greedy;
+            std::vector<std::string> notes;
+            bool ref_save = rq.ref_save;
+            const std::map<std::string, RpkTensor>* refp = nullptr;
+            std::string tag_used = tag;
+            if (!ref_wav.empty()) {
+                std::string ref_lang = rq.ref_lang;
+                if (ref_lang == "english") ref_lang = "en";
+                else if (ref_lang == "chinese") ref_lang = "zh";
+                if (ref_lang != "zh" && ref_lang != "en")
+                    throw std::runtime_error("unsupported ref_lang: " + ref_lang);
+                refp = &get_ref_rt(ref_wav, ref_text, ref_save, ref_lang);
+                tag_used = "(runtime)";
+                notes.push_back("runtime-extracted reference from " + ref_wav +
+                                (ref_save ? ", saved as a pack" : ""));
+            } else {
+                if (find_tag_file(tag).empty()) { tag_used = "neutral1"; notes.push_back("tag '" + tag + "' missing, fell back to neutral1"); }
+                refp = &get_ref(tag_used);
             }
+            const auto& ref = *refp;
+
+            // ---- Target text frontend: Chinese text
+            // takes the Chinese chain (phones + RoBERTa
+            // features); English takes the full English
+            // chain when its assets are present, else the
+            // legacy frontend (shell behavior: prepend
+            // "."). BERT features are zeros outside the
+            // Chinese chain; upstream has none there. ----
+            auto t0 = Clock::now();
+            int fb = 0;
+            std::vector<int64_t> text_ids;
+            std::vector<float> text_bert;
+            bool want_zh = contains_cjk(text);
+            if (want_zh && !zh_ext_tried) {
+                zh_ext_tried = true;
+                std::string err;
+                zh_ext_ready = zh_ext.init_text(root + "/host/refextract", err);
+                if (!zh_ext_ready)
+                    notes.push_back("chinese frontend unavailable (" + err + "); legacy g2p used");
+            }
+            if (want_zh && zh_ext_ready) {
+                zh_ext.frontend_zh(text, text_ids, text_bert);
+            } else {
+                if (!eng_ready && !want_zh)
+                    notes.push_back("english frontend unavailable; legacy g2p used");
+                text_ids = eng_ready ? eng_g2p.phones_to_ids(eng2p::u8_to_w(text))
+                                     : g2p.text_to_ids("." + text, fb);
+                text_bert.assign(text_ids.size() * 1024, 0.0f);
+            }
+            double t_g2p = ms_since(t0);
+            int64_t L = text_ids.size();
+            const auto& ref_seq = ref.at("ref_seq");
+            const auto& ref_bert = ref.at("ref_bert");
+            const auto& ssl = ref.at("ssl_content");
+
+            // ---- GPT encoder ----
+            t0 = Clock::now();
+            std::map<std::string, nativeeng::Tensor> fenc_out;
+            int64_t plen = 0;
+            {
+                std::map<std::string, nativeeng::Tensor> ein;
+                ein.emplace("ref_seq", ft_from_rpk(ref_seq));
+                nativeeng::Tensor tt; tt.dtype = 7; tt.data = (const uint8_t*)text_ids.data(); tt.shape = {1, L};
+                ein.emplace("text_seq", tt);
+                ein.emplace("ref_bert", ft_from_rpk(ref_bert));
+                nativeeng::Tensor tb; tb.dtype = 1; tb.data = (const uint8_t*)text_bert.data(); tb.shape = {L, 1024};
+                ein.emplace("text_bert", tb);
+                ein.emplace("ssl_content", ft_from_rpk(ssl));
+                fenc_out = fh.enc->run(ein);
+                plen = fenc_out.at("prompts").shape[1];
+            }
+            double t_enc = ms_since(t0);
+
+            // ---- first stage + decode loop ----
+            std::vector<int64_t> gen;
+            int steps = 0;
+            double t_first = 0, t_dec = 0;
+            {
+                // Name-bound protocol on native plans (same as
+                // tf_check): stage state ping-pongs between
+                // two Plan instances so the previous step's outputs
+                // feed back as inputs without copies.
+                t0 = Clock::now();
+                std::map<std::string, nativeeng::Tensor> fin;
+                fin.emplace("x", fenc_out.at("x"));
+                fin.emplace("prompts", fenc_out.at("prompts"));
+                auto fstate = fh.first->run(fin);
+                t_first = ms_since(t0);
+                fh.enc->release_arena();  // x/prompts were consumed by the first run
+                {
+                    auto& y0 = fstate.at("y");
+                    const int64_t* yd = (const int64_t*)y0.data;
+                    gen.push_back(yd[y0.shape[1] - 1]);
+                }
+                t0 = Clock::now();
+                std::mt19937_64 rng((uint64_t)seed);
+                // Indexed decode: per-plan slot permutations
+                // (built once) replace the per-step name maps.
+                // first_out -> stage_in renames y->iy,
+                // y_emb->iy_emb, present_*->past_*; stage outputs
+                // feed the other stage plan the same way.
+                auto slot_of = [](const std::vector<std::string>& names, const std::string& n) {
+                    for (size_t i = 0; i < names.size(); i++)
+                        if (names[i] == n) return (int)i;
+                    return -1;
+                };
+                auto feed_perm = [&](const std::vector<std::string>& src_out,
+                                     const std::vector<std::string>& dst_in) {
+                    std::vector<int> perm(dst_in.size(), -1);
+                    for (size_t i = 0; i < dst_in.size(); i++) {
+                        const std::string& dn = dst_in[i];
+                        std::string sn = dn;
+                        if (dn == "iy") sn = "y";
+                        else if (dn == "iy_emb") sn = "y_emb";
+                        else if (dn.rfind("past_k_", 0) == 0) sn = "present_k_" + dn.substr(7);
+                        else if (dn.rfind("past_v_", 0) == 0) sn = "present_v_" + dn.substr(7);
+                        perm[i] = slot_of(src_out, sn);
+                        if (perm[i] < 0) throw std::runtime_error("stage feed: no source for " + dn);
+                    }
+                    return perm;
+                };
+                // Stateful KV: one shared cache for both stage
+                // plans, fresh per request. The first stage run
+                // receives the real past tensors (copied in);
+                // later runs pass them as missing and the plans
+                // read/append the cache buffers directly.
+                static const bool use_kv = std::getenv("V2PP_NO_KV") == nullptr;
+                auto kvc = use_kv ? nativeeng::make_kv_cache() : nullptr;
+                if (kvc) {
+                    fh.stage_a->set_kv_cache(kvc);
+                    fh.stage_b->set_kv_cache(kvc);
+                }
+                auto past_mask_of = [](const std::vector<std::string>& names) {
+                    std::vector<char> m(names.size(), 0);
+                    for (size_t i = 0; i < names.size(); i++)
+                        m[i] = names[i].rfind("past_", 0) == 0;
+                    return m;
+                };
+                const auto& a_in = fh.stage_a->input_names();
+                const auto& b_in = fh.stage_b->input_names();
+                std::vector<char> past_mask_a = past_mask_of(a_in);
+                std::vector<char> past_mask_b = past_mask_of(b_in);
+                const auto& a_out = fh.stage_a->output_names();
+                const auto& b_out = fh.stage_b->output_names();
+                std::vector<int> perm_first_a = feed_perm(fh.first->output_names(), a_in);
+                std::vector<int> perm_ab = feed_perm(a_out, b_in);
+                std::vector<int> perm_ba = feed_perm(b_out, a_in);
+                int y_slot_a = slot_of(a_out, "y"), y_slot_b = slot_of(b_out, "y");
+                int lg_slot_a = slot_of(a_out, "logits_penalized");
+                int lg_slot_b = slot_of(b_out, "logits_penalized");
+                if (y_slot_a < 0 || y_slot_b < 0 || lg_slot_a < 0 || lg_slot_b < 0)
+                    throw std::runtime_error("stage outputs missing y/logits_penalized");
+                std::vector<nativeeng::Tensor> state(a_in.size());
+                {
+                    // fstate is in fh.first's output order.
+                    const auto& fo = fh.first->output_names();
+                    std::vector<nativeeng::Tensor> fvec(fo.size());
+                    for (size_t i = 0; i < fo.size(); i++) fvec[i] = fstate.at(fo[i]);
+                    for (size_t i = 0; i < state.size(); i++) state[i] = fvec[perm_first_a[i]];
+                }
+                bool use_a = true;
+                while (gen.back() != EOS_ID && steps < MAX_STEPS) {
+                    std::vector<nativeeng::Tensor> out =
+                        (use_a ? fh.stage_a : fh.stage_b)->run_vec(state);
+                    steps++;
+                    const auto& lg = out[use_a ? lg_slot_a : lg_slot_b];
+                    const float* logits = (const float*)lg.data;
+                    size_t lnum = (size_t)lg.numel();
+                    const float* last_row = logits + (lnum - VOCAB);
+                    int64_t nxt = sample_token(last_row, VOCAB, top_k, top_p, temperature, rng, greedy);
+                    auto& yv = out[use_a ? y_slot_a : y_slot_b];
+                    int64_t* yd = (int64_t*)yv.data;
+                    yd[yv.shape[1] - 1] = nxt;
+                    gen.push_back(nxt);
+                    const std::vector<int>& perm = use_a ? perm_ab : perm_ba;
+                    const std::vector<char>& pmask = use_a ? past_mask_b : past_mask_a;
+                    state.assign(perm.size(), nativeeng::Tensor{});
+                    for (size_t i = 0; i < perm.size(); i++)
+                        state[i] = (use_kv && pmask[i]) ? nativeeng::Tensor{} : out[perm[i]];
+                    use_a = !use_a;
+                }
+                t_dec = ms_since(t0);
+                fh.first->release_arena();  // stage plans own the live state now
+            }
+
+            // pred_semantic = tokens before first EOS
+            std::vector<int64_t> pred;
+            for (auto tk : gen) { if (tk >= EOS_ID) break; pred.push_back(tk); }
+            if (pred.empty()) throw std::runtime_error("empty semantic sequence");
+
+            // Streaming (native engine, packed vits only):
+            // rq.stream runs the vits front once for the
+            // latent z, then synthesizes the purely convolutional
+            // decoder (split graphs, tools/split_vits.py) in
+            // chunks of chunk_tokens tokens, each chunk handed
+            // to the chunk sink (raw vits output, pre
+            // output-chain) as it lands. Slicing the semantic
+            // input itself is unsound (the front aligns text
+            // and semantic globally), but the decoder is exactly
+            // local: chunk_ctx tokens of latent context on both
+            // sides (16 frames at the default) reproduce the
+            // one-shot audio bit-exactly (vits_slice_check). The
+            // final samples still go through the normal output
+            // chain, built from the concatenated chunk audio.
+            bool want_stream = rq.stream;
+            int64_t chunk_tokens = rq.chunk_tokens;
+            int64_t chunk_ctx = rq.chunk_ctx;
+            if (chunk_tokens < 1) chunk_tokens = 25;
+            if (chunk_ctx < 0) chunk_ctx = 0;
+            bool streamed = false;
+            double first_audio_ms = -1;
+            int n_chunks = 0;
+
+            // ---- vits ----
+            t0 = Clock::now();
+            std::vector<float> audio_free;
+            const float* audio = nullptr;
+            size_t n_audio = 0;
+            {
+                auto make_vits_feed = [&]() {
+                    std::map<std::string, nativeeng::Tensor> vin;
+                    nativeeng::Tensor vt; vt.dtype = 7; vt.data = (const uint8_t*)text_ids.data(); vt.shape = {1, L};
+                    vin.emplace("text_seq", vt);
+                    nativeeng::Tensor vp; vp.dtype = 7; vp.data = (const uint8_t*)pred.data(); vp.shape = {1, 1, (int64_t)pred.size()};
+                    vin.emplace("pred_semantic", vp);
+                    vin.emplace("ge", ft_from_rpk(ref.at("ge")));
+                    vin.emplace("ge_advanced", ft_from_rpk(ref.at("ge_advanced")));
+                    return vin;
+                };
+                auto run_vits_full = [&]() {
+                    auto vout_f = fh.vits->run(make_vits_feed());
+                    std::vector<float> out = ft_to_vec(vout_f.at("audio"));
+                    fh.vits->release_arena();  // audio is copied out; drop the vits peak
+                    return out;
+                };
+                const int64_t T = (int64_t)pred.size();
+                if (want_stream && fh.vits_split && T > chunk_tokens) {
+                    try {
+                        if (!fh.vits_front) {
+                            fh.vits_front = compile_plan_file(root + "/host/packed_graphs/vits_front.onnx", "vits_front");
+                            fh.vits_front->set_packed_lookup(fh.pool_v->lookup());
+                            fh.vits_dec = compile_plan_file(root + "/host/packed_graphs/vits_dec.onnx", "vits_dec");
+                            fh.vits_dec->set_packed_lookup(fh.pool_v->lookup());
+                        }
+                        const std::string ZN = "/vq_model/Mul_2_output_0";
+                        auto fout = fh.vits_front->run(make_vits_feed());
+                        const nativeeng::Tensor& zt = fout.at(ZN);
+                        if (zt.dtype != 1 || zt.shape.size() != 3)
+                            throw std::runtime_error("vits front: unexpected latent shape");
+                        const int64_t C = zt.shape[1], F = zt.shape[2];
+                        std::vector<float> z = ft_to_vec(zt);
+                        fh.vits_front->release_arena();
+                        if (F % T) throw std::runtime_error("vits front: latent frames not a multiple of tokens");
+                        const int64_t fpt = F / T;              // latent frames per token (2)
+                        const int64_t spf = 1280 / fpt;         // samples per latent frame (640)
+                        const int64_t chunk_f = chunk_tokens * fpt;
+                        const int64_t ctx_f = chunk_ctx * fpt;
+                        audio_free.reserve((size_t)T * 1280);
+                        std::vector<float> zslice;
+                        for (int64_t s = 0; s < F; s += chunk_f) {
+                            int64_t e = std::min(F, s + chunk_f);
+                            int64_t cs = std::max<int64_t>(0, s - ctx_f);
+                            int64_t ce = std::min(F, e + ctx_f);
+                            // z is [1, C, F] channel-major: a frame
+                            // slice is a per-channel row copy.
+                            zslice.assign((size_t)(ce - cs) * C, 0);
+                            for (int64_t c = 0; c < C; c++)
+                                std::copy(z.begin() + (size_t)c * F + cs, z.begin() + (size_t)c * F + ce,
+                                          zslice.begin() + (size_t)c * (ce - cs));
+                            std::map<std::string, nativeeng::Tensor> din;
+                            nativeeng::Tensor zv; zv.dtype = 1; zv.data = (const uint8_t*)zslice.data(); zv.shape = {1, C, ce - cs};
+                            din.emplace(ZN, zv);
+                            din.emplace("ge", ft_from_rpk(ref.at("ge")));
+                            auto dout = fh.vits_dec->run(din);
+                            std::vector<float> raw = ft_to_vec(dout.at("audio"));
+                            fh.vits_dec->release_arena();
+                            size_t off = (size_t)(s - cs) * spf;
+                            size_t len = (size_t)(e - s) * spf;
+                            if (raw.size() != (size_t)(ce - cs) * spf)
+                                throw std::runtime_error("vits dec chunk length off the spf mapping");
+                            if (sink) sink(raw.data() + off, len, n_chunks);
+                            audio_free.insert(audio_free.end(), raw.begin() + off, raw.begin() + off + len);
+                            n_chunks++;
+                            if (first_audio_ms < 0) first_audio_ms = ms_since(t_req);
+                        }
+                        streamed = true;
+                    } catch (const std::exception& e) {
+                        notes.push_back(std::string("stream failed, one-shot used: ") + e.what());
+                        audio_free.clear();
+                        n_chunks = 0;
+                        first_audio_ms = -1;
+                    }
+                }
+                if (!streamed) {
+                    if (want_stream && !fh.vits_split)
+                        notes.push_back("stream not used: split vits graphs only exist on the packed native path");
+                    else if (want_stream && T <= chunk_tokens)
+                        notes.push_back("stream not used: sequence fits one chunk");
+                    audio_free = run_vits_full();
+                }
+                audio = audio_free.data();
+                n_audio = audio_free.size();
+            }
+            double t_vits = ms_since(t0);
+
+            // Output stage: deess2air before silence trimming.
+            // Request field deess (default true) toggles it.
+            bool use_deess = rq.deess;
+            std::vector<float> processed;
+            const float* audio_out = audio;
+            double t_deess = 0;
+            if (use_deess) {
+                processed.assign(audio, audio + n_audio);
+                auto td = Clock::now();
+                deess::deess2air(processed.data(), n_audio, SR, processed.data());
+                t_deess = ms_since(td);
+                audio_out = processed.data();
+            }
+
+            auto [lo, hi] = trim_range(audio_out, n_audio, 1.3, SR);
+
+            // Final stage (chain amendment): tanh soft clip on the trimmed
+            // segment, RMS-preserving; per sentence, no carried state.
+            // Request field softclip (default true) toggles it for A/B.
+            bool use_softclip = rq.softclip;
+            std::vector<float> seg(audio_out + lo, audio_out + hi);
+            deess::LevelStats lv{};
+            if (use_softclip) {
+                lv = deess::softclip(seg.data(), seg.size());
+            } else if (!seg.empty()) {
+                double pk = 0, acc = 0;
+                for (float v : seg) { double a = std::fabs((double)v); if (a > pk) pk = a; acc += (double)v * v; }
+                lv.peak_in = lv.peak_out = pk;
+                lv.rms_in = lv.rms_out = std::sqrt(acc / (double)seg.size());
+            }
+
+            res.ok = true;
+            res.samples = std::move(seg);
+            res.duration_s = (hi - lo) / (double)SR;
+            res.elapsed_ms = (long long)ms_since(t_req);
+            res.steps = steps;
+            res.tokens = gen;
+            res.tag_used = tag_used;
+            res.g2p_fallback = fb;
+            res.timing.g2p = t_g2p;
+            res.timing.encoder = t_enc;
+            res.timing.first = t_first;
+            res.timing.decode = t_dec;
+            res.timing.decode_per_step = steps ? t_dec / steps : 0;
+            res.timing.vits = t_vits;
+            res.timing.deess = t_deess;
+            res.timing.total = ms_since(t_req);
+            res.timing.first_audio_ms = first_audio_ms;
+            res.deess_applied = use_deess;
+            res.softclip_applied = use_softclip;
+            res.streamed = streamed;
+            res.chunks = n_chunks;
+            res.levels = lv;
+            res.rss_mb = rss_kb() / 1024.0;
+            res.notes = notes;
+        } catch (const std::exception& e) {
+            res.ok = false;
+            res.error = e.what();
+            res.elapsed_ms = (long long)ms_since(t_req);
         }
-        {
-            auto mb = [](size_t b) { return b / 1048576.0; };
-            std::cerr << "[native] final arenas MB: enc " << mb(fh.enc->arena_bytes()) << ", first "
-                      << mb(fh.first->arena_bytes()) << ", stage_a " << mb(fh.stage_a->arena_bytes())
-                      << ", stage_b " << mb(fh.stage_b->arena_bytes()) << ", vits "
-                      << mb(fh.vits->arena_bytes()) << "; rss " << rss_kb() / 1024 << " MB\n";
+        return res;
+    }
+};
+
+// ---------------- command line ----------------
+
+// Minimal flag parsing in the shape of Go's flag package: flags
+// precede positional arguments, "--" ends flag parsing.
+struct CmdArgs {
+    std::map<std::string, std::string> opt;
+    std::set<std::string> on;
+    std::vector<std::string> pos;
+    bool help = false;
+};
+static CmdArgs parse_cmd_args(const std::vector<std::string>& argv,
+                              const std::set<std::string>& value_flags,
+                              const std::set<std::string>& bool_flags) {
+    CmdArgs a;
+    bool positional = false;
+    for (size_t i = 0; i < argv.size(); i++) {
+        std::string tok = argv[i];
+        if (positional) { a.pos.push_back(tok); continue; }
+        if (tok == "--") { positional = true; continue; }
+        if (tok.size() < 2 || tok[0] != '-' || tok == "-") { positional = true; a.pos.push_back(tok); continue; }
+        std::string name = tok[1] == '-' ? tok.substr(2) : tok.substr(1);
+        std::string inline_val;
+        bool has_inline = false;
+        if (auto eq = name.find('='); eq != std::string::npos) {
+            inline_val = name.substr(eq + 1);
+            name = name.substr(0, eq);
+            has_inline = true;
         }
+        if (name == "h" || name == "help") { a.help = true; continue; }
+        if (bool_flags.count(name)) {
+            if (!has_inline || inline_val == "true" || inline_val == "1") a.on.insert(name);
+            else if (inline_val != "false" && inline_val != "0")
+                throw std::runtime_error("bad boolean value for --" + name);
+            continue;
+        }
+        if (value_flags.count(name)) {
+            if (has_inline) { a.opt[name] = inline_val; continue; }
+            if (i + 1 >= argv.size()) throw std::runtime_error("flag needs an argument: --" + name);
+            a.opt[name] = argv[++i];
+            continue;
+        }
+        throw std::runtime_error("unknown flag: --" + name);
+    }
+    return a;
+}
+static std::string arg_str(const CmdArgs& a, const char* k, const std::string& d) {
+    auto it = a.opt.find(k);
+    return it == a.opt.end() ? d : it->second;
+}
+static long long arg_ll(const CmdArgs& a, const char* k, long long d) {
+    auto it = a.opt.find(k);
+    return it == a.opt.end() ? d : std::stoll(it->second);
+}
+static double arg_d(const CmdArgs& a, const char* k, double d) {
+    auto it = a.opt.find(k);
+    return it == a.opt.end() ? d : std::stod(it->second);
+}
+static HostOptions engine_opts(const CmdArgs& a) {
+    HostOptions o;
+    o.threads = (int)arg_ll(a, "threads", 4);
+    o.fp32_graphs = a.on.count("fp32-graphs") > 0;
+    o.fp16_weights = a.on.count("fp16-weights") > 0;
+    return o;
+}
+static std::string abs_path(const std::string& p) {
+    std::error_code ec;
+    auto ap = fs::absolute(p, ec);
+    return ec ? p : ap.string();
+}
+
+// ---------------------------------------------------------------------------
+// v2pp say
+// ---------------------------------------------------------------------------
+
+static int cmd_say(const std::vector<std::string>& argv) {
+    CmdArgs a = parse_cmd_args(argv,
+        {"root", "out", "voice", "ref-wav", "ref-text", "ref-lang", "seed",
+         "top-k", "top-p", "temperature", "chunk-tokens", "chunk-ctx", "threads"},
+        {"ref-save", "greedy", "stream", "fp32-graphs", "fp16-weights", "no-deess", "no-softclip"});
+    if (a.help) {
+        std::cerr <<
+            "usage: v2pp say --root R --out out.wav [flags] <text...>\n"
+            "  --voice TAG          reference pack tag (default neutral1)\n"
+            "  --ref-wav F --ref-text T [--ref-lang zh|en] [--ref-save]\n"
+            "                       extract the reference at runtime instead of --voice\n"
+            "  --seed N             sampling seed (default 42)\n"
+            "  --greedy             greedy decoding instead of sampling\n"
+            "  --top-k N --top-p F --temperature F   sampling controls (20 / 0.9 / 0.85)\n"
+            "  --stream [--chunk-tokens N] [--chunk-ctx N]\n"
+            "                       stream decoder chunks to <out>.pcm as they land\n"
+            "  --threads N --fp32-graphs --fp16-weights   engine load options\n"
+            "  --no-deess --no-softclip                  output-stage toggles\n";
         return 0;
+    }
+    std::string root = arg_str(a, "root", "");
+    std::string out = arg_str(a, "out", "");
+    std::string text;
+    for (size_t i = 0; i < a.pos.size(); i++) { if (i) text += " "; text += a.pos[i]; }
+    if (root.empty()) throw std::runtime_error("--root is required");
+    if (out.empty()) throw std::runtime_error("--out is required");
+    if (text.empty()) throw std::runtime_error("no text to synthesize");
+    std::string ref_wav = arg_str(a, "ref-wav", "");
+    std::string ref_text = arg_str(a, "ref-text", "");
+    if (!ref_wav.empty() && ref_text.empty())
+        throw std::runtime_error("--ref-text is required with --ref-wav");
+
+    Host host;
+    host.load(root, engine_opts(a));
+
+    Request rq;
+    rq.text = text;
+    rq.seed = arg_ll(a, "seed", 42);
+    if (!ref_wav.empty()) {
+        rq.ref_wav = abs_path(ref_wav);
+        rq.ref_text = ref_text;
+        rq.ref_lang = arg_str(a, "ref-lang", "zh");
+        rq.ref_save = a.on.count("ref-save") > 0;
+    } else {
+        rq.tag = arg_str(a, "voice", "neutral1");
+    }
+    rq.greedy = a.on.count("greedy") > 0;
+    rq.top_k = (int)arg_ll(a, "top-k", 20);
+    rq.top_p = arg_d(a, "top-p", 0.9);
+    rq.temperature = arg_d(a, "temperature", 0.85);
+    rq.stream = a.on.count("stream") > 0;
+    rq.chunk_tokens = arg_ll(a, "chunk-tokens", 25);
+    rq.chunk_ctx = arg_ll(a, "chunk-ctx", 8);
+    rq.deess = !a.on.count("no-deess");
+    rq.softclip = !a.on.count("no-softclip");
+
+    // Streaming chunks land in <out>.pcm (s16le raw vits output,
+    // pre output-chain), appended as they are decoded.
+    std::ofstream pcm_out;
+    ChunkSink sink;
+    if (rq.stream) {
+        sink = [&](const float* p, size_t n, int) {
+            if (!pcm_out.is_open()) pcm_out.open(out + ".pcm", std::ios::binary);
+            auto b = pcm16_bytes(p, n);
+            pcm_out.write((const char*)b.data(), (std::streamsize)b.size());
+            pcm_out.flush();
+        };
+    }
+    Result res = host.synthesize(rq, sink);
+    host.report_arenas();
+    if (!res.ok) throw std::runtime_error(res.error);
+    for (auto& n : res.notes) std::cerr << "note: " << n << "\n";
+    {
+        auto parent = fs::path(out).parent_path();
+        if (!parent.empty()) fs::create_directories(parent);
+    }
+    write_wav(out, res.samples.data(), res.samples.size(), 32000);
+    printf("%s  %.2fs  tag=%s  elapsed=%lldms\n", out.c_str(), res.duration_s,
+           res.tag_used.c_str(), res.elapsed_ms);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// v2pp serve
+// ---------------------------------------------------------------------------
+
+static bool send_all(int fd, const std::string& data) {
+    size_t off = 0;
+    while (off < data.size()) {
+        ssize_t k = send(fd, data.data() + off, data.size() - off, 0);
+        if (k <= 0) return false;
+        off += (size_t)k;
+    }
+    return true;
+}
+static void send_response(int fd, int status, const std::string& ctype, const std::string& body) {
+    const char* text = "OK";
+    switch (status) {
+        case 200: text = "OK"; break;
+        case 400: text = "Bad Request"; break;
+        case 404: text = "Not Found"; break;
+        case 405: text = "Method Not Allowed"; break;
+        case 502: text = "Bad Gateway"; break;
+        default: text = "Error"; break;
+    }
+    std::ostringstream os;
+    os << "HTTP/1.1 " << status << " " << text << "\r\n"
+       << "Content-Type: " << ctype << "\r\n"
+       << "Content-Length: " << body.size() << "\r\n"
+       << "Connection: close\r\n\r\n" << body;
+    send_all(fd, os.str());
+}
+static void send_api_error(int fd, int status, const std::string& msg) {
+    send_response(fd, status, "application/json",
+                  "{\"error\":{\"message\":\"" + json_escape(msg) +
+                      "\",\"type\":\"invalid_request_error\"}}\n");
+}
+
+struct HttpRequest {
+    std::string method, path, body;
+};
+static bool read_http_request(int fd, HttpRequest& rq) {
+    std::string buf;
+    char tmp[16384];
+    size_t hdr_end = std::string::npos;
+    while (hdr_end == std::string::npos) {
+        ssize_t k = recv(fd, tmp, sizeof tmp, 0);
+        if (k <= 0) return false;
+        buf.append(tmp, (size_t)k);
+        if (buf.size() > (1u << 20)) return false;
+        hdr_end = buf.find("\r\n\r\n");
+    }
+    std::string head = buf.substr(0, hdr_end);
+    std::string rest = buf.substr(hdr_end + 4);
+    size_t eol = head.find("\r\n");
+    std::string line = head.substr(0, eol);
+    {
+        std::istringstream is(line);
+        std::string version;
+        if (!(is >> rq.method >> rq.path >> version)) return false;
+    }
+    size_t content_length = 0;
+    for (size_t p = eol + 2; p < head.size();) {
+        size_t e = head.find("\r\n", p);
+        if (e == std::string::npos) e = head.size();
+        std::string h = head.substr(p, e - p);
+        if (auto colon = h.find(':'); colon != std::string::npos) {
+            std::string name = h.substr(0, colon);
+            for (auto& c : name) c = (char)tolower((unsigned char)c);
+            if (name == "content-length")
+                content_length = (size_t)std::strtoull(h.substr(colon + 1).c_str(), nullptr, 10);
+        }
+        p = e + 2;
+    }
+    if (content_length > (16u << 20)) return false;
+    while (rest.size() < content_length) {
+        ssize_t k = recv(fd, tmp, sizeof tmp, 0);
+        if (k <= 0) return false;
+        rest.append(tmp, (size_t)k);
+    }
+    rq.body = rest.substr(0, content_length);
+    if (auto q = rq.path.find('?'); q != std::string::npos) rq.path = rq.path.substr(0, q);
+    return true;
+}
+
+static void handle_http(Host& host, int fd, const HttpRequest& rq) {
+    if (rq.path == "/healthz") {
+        send_response(fd, 200, "text/plain; charset=utf-8", "ok");
+        return;
+    }
+    if (rq.path == "/v1/models") {
+        send_response(fd, 200, "application/json",
+                      "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-sovits-v2pp\",\"object\":\"model\"}]}");
+        return;
+    }
+    if (rq.path != "/v1/audio/speech") {
+        send_response(fd, 404, "text/plain; charset=utf-8", "404 page not found\n");
+        return;
+    }
+    if (rq.method != "POST") {
+        send_api_error(fd, 405, "POST only");
+        return;
+    }
+    Json body;
+    try {
+        body = JsonParser(rq.body).parse();
     } catch (const std::exception& e) {
-        std::cerr << "fatal: " << e.what() << "\n";
+        send_api_error(fd, 400, std::string("invalid JSON body: ") + e.what());
+        return;
+    }
+    // "speed" is accepted and ignored: the engine has no speed input.
+    std::string input = body.find("input") ? body.find("input")->as_str() : "";
+    {
+        std::string t = input;
+        size_t b = t.find_first_not_of(" \t\r\n"), e = t.find_last_not_of(" \t\r\n");
+        if (b == std::string::npos) {
+            send_api_error(fd, 400, "input is required");
+            return;
+        }
+    }
+    std::string format = body.find("response_format") ? body.find("response_format")->as_str() : "";
+    if (format.empty()) format = "wav";
+    if (format != "wav" && format != "pcm") {
+        send_api_error(fd, 400, "unsupported response_format " + format + ": only wav and pcm are supported");
+        return;
+    }
+    std::string voice = body.find("voice") ? body.find("voice")->as_str() : "";
+    if (voice.empty()) voice = "neutral1";
+    Request srq;
+    srq.text = input;
+    srq.tag = voice;
+    srq.seed = 42;
+    Result res = host.synthesize(srq);
+    if (!res.ok) {
+        send_api_error(fd, 502, res.error);
+        return;
+    }
+    // Notes are diagnostics now, not failures: the in-process
+    // result carries a real error field, so a request that fell
+    // back (e.g. an unknown voice tag) still serves its audio.
+    for (auto& n : res.notes) std::cerr << "v2pp serve: note: " << n << "\n";
+    if (format == "pcm") {
+        auto b = pcm16_bytes(res.samples.data(), res.samples.size());
+        send_response(fd, 200, "audio/L16", std::string((const char*)b.data(), b.size()));
+    } else {
+        auto b = wav_bytes(res.samples.data(), res.samples.size(), 32000);
+        send_response(fd, 200, "audio/wav", std::string((const char*)b.data(), b.size()));
+    }
+}
+
+static int cmd_serve(const std::vector<std::string>& argv) {
+    CmdArgs a = parse_cmd_args(argv, {"root", "addr", "threads"}, {"fp32-graphs", "fp16-weights"});
+    if (a.help) {
+        std::cerr <<
+            "usage: v2pp serve --root R [--addr :8080] [--threads N] [--fp32-graphs] [--fp16-weights]\n"
+            "  POST /v1/audio/speech   {\"model\", \"input\", \"voice\", \"response_format\", \"speed\"}\n"
+            "  GET  /v1/models         model list\n"
+            "  GET  /healthz           liveness\n";
+        return 0;
+    }
+    std::string root = arg_str(a, "root", "");
+    std::string addr = arg_str(a, "addr", ":8080");
+    if (root.empty()) throw std::runtime_error("--root is required");
+
+    Host host;
+    host.load(root, engine_opts(a));
+
+    std::string host_part, port_part;
+    if (auto colon = addr.rfind(':'); colon != std::string::npos) {
+        host_part = addr.substr(0, colon);
+        port_part = addr.substr(colon + 1);
+    } else {
+        port_part = addr;
+    }
+    int port = std::stoi(port_part);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) throw std::runtime_error(std::string("socket: ") + strerror(errno));
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    if (host_part.empty() || host_part == "*") {
+        sa.sin_addr.s_addr = INADDR_ANY;
+    } else if (inet_pton(AF_INET, host_part.c_str(), &sa.sin_addr) != 1) {
+        throw std::runtime_error("bad listen address: " + addr);
+    }
+    if (bind(fd, (sockaddr*)&sa, sizeof sa) != 0)
+        throw std::runtime_error(std::string("bind ") + addr + ": " + strerror(errno));
+    if (listen(fd, 16) != 0)
+        throw std::runtime_error(std::string("listen: ") + strerror(errno));
+    signal(SIGPIPE, SIG_IGN);
+    std::cerr << "v2pp serve: root=" << root << " listening on " << addr << "\n";
+    while (true) {
+        int c = accept(fd, nullptr, nullptr);
+        if (c < 0) continue;
+        HttpRequest rq;
+        if (read_http_request(c, rq)) handle_http(host, c, rq);
+        close(c);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// v2pp root
+// ---------------------------------------------------------------------------
+
+// copy_path copies a file or directory tree, dereferencing
+// symlinks so the assembled root is self-contained.
+static void copy_path(const fs::path& src, const fs::path& dst) {
+    std::error_code ec;
+    auto st = fs::status(src, ec);  // follows symlinks
+    if (ec) throw std::runtime_error("cannot stat: " + src.string());
+    if (fs::is_directory(st)) {
+        fs::create_directories(dst);
+        for (auto& e : fs::directory_iterator(src))
+            copy_path(e.path(), dst / e.path().filename());
+        return;
+    }
+    if (!fs::is_regular_file(st)) return;  // sockets, devices, fifos: not assets, skip
+    auto parent = dst.parent_path();
+    if (!parent.empty()) fs::create_directories(parent);
+    fs::copy_file(src, dst, fs::copy_options::overwrite_existing);
+}
+
+// locate_piece finds one asset piece under --from: either in the
+// engine layout (<from>/host/<name>, <from>/wo-packs) or flat
+// (<from>/<name>, or <from> itself when marker is present).
+static bool locate_piece(const std::string& from, const std::string& name, const std::string& marker,
+                         fs::path& found) {
+    std::vector<fs::path> candidates;
+    if (name == "wo-packs") {
+        candidates = {fs::path(from) / "wo-packs", fs::path(from)};
+    } else {
+        candidates = {fs::path(from) / "host" / name, fs::path(from) / name};
+    }
+    for (auto& c : candidates) {
+        std::error_code ec;
+        if (!fs::is_directory(c, ec)) continue;
+        if (marker.empty() || fs::exists(c / marker)) { found = c; return true; }
+    }
+    return false;
+}
+
+static int cmd_root(const std::vector<std::string>& argv) {
+    CmdArgs a = parse_cmd_args(argv,
+        {"from", "out", "voice-name", "ref-wav", "ref-text", "ref-lang"}, {});
+    if (a.help) {
+        std::cerr <<
+            "usage: v2pp root --from ASSETS --out ROOT [--voice-name NAME --ref-wav ref.wav --ref-text \"...\"] [--ref-lang zh]\n";
+        return 0;
+    }
+    std::string from = arg_str(a, "from", "");
+    std::string out = arg_str(a, "out", "");
+    std::string voice_name = arg_str(a, "voice-name", "");
+    std::string ref_wav = arg_str(a, "ref-wav", "");
+    std::string ref_text = arg_str(a, "ref-text", "");
+    if (from.empty()) throw std::runtime_error("--from is required");
+    if (out.empty()) throw std::runtime_error("--out is required");
+    if (!voice_name.empty() && (ref_wav.empty() || ref_text.empty()))
+        throw std::runtime_error("--voice-name needs --ref-wav and --ref-text");
+
+    // Layout the engine reads, relative to the root:
+    //   wo-packs/manifest.json (+ the .npz packs)
+    //   host/packed_graphs/*.onnx (+ .json sidecars)
+    //   host/data/                 (g2p frontend data)
+    //   host/refpacks/index.json   (tag -> {"file": ...}), *.rpk packs
+    //   host/refextract/           (runtime extraction assets, optional)
+    //   work/wo_graphs/w4/t2s_encoder_fp32.onnx  (GPT encoder template;
+    //     the only file read from work/ on this path - the other graph
+    //     templates come from host/packed_graphs)
+    struct Piece { const char* name; const char* marker; bool required; };
+    const Piece pieces[] = {
+        {"wo-packs", "manifest.json", true},
+        {"packed_graphs", "", true},
+        {"data", "", true},
+        {"refpacks", "", false},
+        {"refextract", "", false},
+    };
+    for (auto& p : pieces) {
+        fs::path dst = fs::path(out) / p.name;
+        if (std::string(p.name) != "wo-packs") dst = fs::path(out) / "host" / p.name;
+        fs::path src;
+        if (!locate_piece(from, p.name, p.marker, src)) {
+            if (p.required)
+                throw std::runtime_error(std::string("required asset piece \"") + p.name +
+                                         "\" not found under " + from);
+            std::cerr << "v2pp root: optional piece \"" << p.name << "\" not found, skipped\n";
+            continue;
+        }
+        std::cerr << "v2pp root: " << src.string() << " -> " << dst.string() << "\n";
+        try {
+            copy_path(src, dst);
+        } catch (const std::exception& e) {
+            throw std::runtime_error(std::string("copy ") + p.name + ": " + e.what());
+        }
+    }
+    // The GPT encoder graph template: of the whole work/wo_graphs
+    // tree (one ~840 MB directory per quantization variant) the
+    // default path reads only the w4 encoder, so copy just it.
+    fs::path enc_src;
+    for (auto c : {fs::path(from) / "work" / "wo_graphs" / "w4" / "t2s_encoder_fp32.onnx",
+                   fs::path(from) / "wo_graphs" / "w4" / "t2s_encoder_fp32.onnx"}) {
+        if (fs::exists(c)) { enc_src = c; break; }
+    }
+    if (enc_src.empty())
+        throw std::runtime_error("required asset piece \"work/wo_graphs/w4/t2s_encoder_fp32.onnx\" not found under " + from);
+    fs::path enc_dst = fs::path(out) / "work" / "wo_graphs" / "w4" / "t2s_encoder_fp32.onnx";
+    std::cerr << "v2pp root: " << enc_src.string() << " -> " << enc_dst.string() << "\n";
+    try {
+        copy_path(enc_src, enc_dst);
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::string("copy encoder template: ") + e.what());
+    }
+    // The engine parses host/refpacks/index.json at startup; make
+    // sure it exists even when the assets carried no packs.
+    fs::path refpacks_dir = fs::path(out) / "host" / "refpacks";
+    fs::create_directories(refpacks_dir);
+    fs::path index_path = refpacks_dir / "index.json";
+    if (!fs::exists(index_path)) write_file(index_path.string(), (const uint8_t*)"{}\n", 3);
+    printf("root assembled at %s\n", out.c_str());
+    if (voice_name.empty()) return 0;
+
+    // Register the voice: extract the reference tensors in-process
+    // on the assembled root, store the pack as
+    // host/refpacks/<hash>.rpk, then add the user-facing name for
+    // the same file to index.json (the engine resolves tags
+    // through index.json first, then rt_index.json). No synthesis
+    // request is involved anywhere in this path.
+    std::string lang = arg_str(a, "ref-lang", "zh");
+    if (lang == "english") lang = "en";
+    else if (lang == "chinese") lang = "zh";
+    RefExtractor ext;
+    {
+        std::string err;
+        if (!ext.init((fs::path(out) / "host" / "refextract").string(), err))
+            throw std::runtime_error("refextract init: " + err);
+    }
+    std::string wav_abs = abs_path(ref_wav);
+    auto tensors = ext.extract(wav_abs, ref_text, lang);
+    auto wb = read_file(ref_wav);
+    std::string hex = ref_content_hex(wb.data(), wb.size(), ref_text, lang);
+    std::string pack_file = hex + ".rpk";
+    write_rpk((refpacks_dir / pack_file).string(), tensors);
+
+    Json index_doc = JsonParser(read_text(index_path.string())).parse();
+    if (index_doc.type != Json::Obj)
+        throw std::runtime_error("parse existing index.json: not a JSON object");
+    Json entry;
+    entry.type = Json::Obj;
+    {
+        Json f; f.type = Json::Str; f.str = pack_file;
+        Json au; au.type = Json::Str; au.str = fs::path(ref_wav).filename().string();
+        Json tx; tx.type = Json::Str; tx.str = ref_text;
+        entry.obj["file"] = f;
+        entry.obj["audio"] = au;
+        entry.obj["text"] = tx;
+    }
+    index_doc.obj[voice_name] = entry;
+    std::string out_json;
+    json_write_indented(out_json, index_doc, 0);
+    out_json += "\n";
+    write_file(index_path.string(), (const uint8_t*)out_json.data(), out_json.size());
+    printf("voice \"%s\" registered (pack %s)\n", voice_name.c_str(), pack_file.c_str());
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+
+static void usage() {
+    std::cerr <<
+        "v2pp - command line tool for the gptsovits-v2pp-cpu engine\n"
+        "\n"
+        "usage:\n"
+        "  v2pp say   --root R --out out.wav [--voice neutral1] [--seed 42] [--greedy] <text>\n"
+        "  v2pp say   --root R --out out.wav --ref-wav ref.wav --ref-text \"...\" [--ref-lang en] <text>\n"
+        "  v2pp serve --root R [--addr :8080]\n"
+        "  v2pp root  --from ASSETS --out ROOT [--voice-name NAME --ref-wav ref.wav --ref-text \"...\" [--ref-lang zh]]\n"
+        "\n"
+        "run \"v2pp <command> -h\" for a command's flags.\n";
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        usage();
+        return 2;
+    }
+    std::string cmd = argv[1];
+    std::vector<std::string> rest(argv + 2, argv + argc);
+    try {
+        if (cmd == "say") return cmd_say(rest);
+        if (cmd == "serve") return cmd_serve(rest);
+        if (cmd == "root") return cmd_root(rest);
+        if (cmd == "-h" || cmd == "--help" || cmd == "help") {
+            usage();
+            return 0;
+        }
+        usage();
+        std::cerr << "v2pp: unknown command \"" << cmd << "\"\n";
+        return 2;
+    } catch (const std::exception& e) {
+        std::cerr << "v2pp: " << e.what() << "\n";
         return 1;
     }
 }

@@ -66,7 +66,7 @@ root/
   work/fp32_full/    the five graphs above + the two variants
   graphs-fp32/       encoder, first, vits as-is; the stage decoder
                      file holds the *logits* variant's content
-                     (tts_host --fp32-graphs reads this directory)
+                     (the v2pp --fp32-graphs load path reads this directory)
   host/data/         symbols.txt, cmudict.tsv, namedict.tsv
                      (dumped from the Genie env's G2P data)
   host/refpacks/     <tag>.rpk + index.json, precomputed reference

@@ -19,13 +19,13 @@ else()
     set(V2PP_ASM_SRC "")
 endif()
 
-# The host and the two gate tools are the default build. Everything
-# else (micro-benchmarks, one-off probes, the per-stage port checks)
-# is development tooling behind one option.
+# The v2pp binary and the two gate tools are the default build.
+# Everything else (micro-benchmarks, one-off probes, the per-stage
+# port checks) is development tooling behind one option.
 option(V2PP_BUILD_DEV_TOOLS "build benchmarks, probes and per-stage check tools" OFF)
 
-add_executable(tts_host src/main.cpp src/g2p.cpp src/vits_kernels.cpp src/native_engine.cpp src/avx2_kernels.cpp ${V2PP_ASM_SRC} src/ruapu_impl.c)
-target_link_libraries(tts_host PRIVATE pthread)
+add_executable(v2pp src/main.cpp src/g2p.cpp src/vits_kernels.cpp src/native_engine.cpp src/avx2_kernels.cpp ${V2PP_ASM_SRC} src/ruapu_impl.c)
+target_link_libraries(v2pp PRIVATE pthread)
 
 # The two standing correctness gates (see DESIGN.md): GPT
 # teacher-forced token agreement and VITS waveform correlation,
