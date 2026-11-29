@@ -1,6 +1,4 @@
-# Provenance: generalized from the PotatoAmika-era tts-engine tree
-# (work/vits_w4_hybrid.py). Packing math unchanged; hard-coded paths
-# became CLI arguments. This produces the shipped vits pack ("E").
+# Produces the shipped vits pack ("E").
 """Practical hybrid pack (variant E): enc_p and the quantizer codebook at W8
 per-channel, everything else exactly as the W4 pack (group-64 asymmetric,
 W8 fallback for non-divisible shapes, fp32 residuals). Built because variant D

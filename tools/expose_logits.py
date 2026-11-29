@@ -1,5 +1,3 @@
-# Provenance: copied from the PotatoAmika-era tts-engine tree
-# (work/expose_logits.py); already path-free (argv in/out), unchanged.
 """Add the penalized-logits tensor as an extra output of the stage decoder graph,
 so token consistency can be measured on the reproducible greedy path."""
 import onnx, sys

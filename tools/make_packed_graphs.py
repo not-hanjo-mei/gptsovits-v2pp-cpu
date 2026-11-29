@@ -1,6 +1,3 @@
-# Provenance: generalized from the PotatoAmika-era tts-engine tree
-# (host/make_packed_graphs.py). Rewrite logic unchanged; hard-coded
-# paths became CLI arguments.
 """Stage 3: rewrite the two GPT decoder graphs for packed-resident weights.
 
 For each decoder graph (first stage / stage), every MatMul or Gemm whose

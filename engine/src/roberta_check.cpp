@@ -1,5 +1,5 @@
 // roberta_check: run the RoBERTa graph (GenieData/RoBERTa) on the
-// native engine with Genie-frontend inputs for the neutral1 prompt
+// native engine with Genie-frontend inputs for a saved prompt pack
 // and compare phone_features against the ORT run and the shipped
 // refpack's ref_bert.
 //

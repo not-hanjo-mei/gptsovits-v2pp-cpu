@@ -103,9 +103,7 @@ the first failure stops the run and names the stage):
 `dequant_wo.py` is the shared pack-format library (used by
 `make_packed_graphs.py`); `vits_w4_pack.py` is both the all-W4 vits
 measurement packer and the function library `vits_w4_hybrid.py`
-imports. All of these were generalized from the PotatoAmika-era
-tts-engine tree; each file's header names its source. The packing
-math is unchanged from the originals.
+imports.
 
 Carried from the input root into the output root unchanged:
 `work/fp32_full/`, `graphs-fp32/`, `host/data/`, `host/refpacks/`,
@@ -140,14 +138,13 @@ the runtime loads in W4 mode is `wo-packs/` + `host/`.
 
 ## Verifying a converted root
 
-With the check tools built (`cmake -S engine -B build
--DPOTATO_FREE_ONLY=ON` in the repo's main state):
+With the check tools built (`cmake -S engine -B build`):
 
 ```
-build/tf_check_free   --root OUT                    # tf_agree 299/361
-build/tf_check_free   --root OUT --mode fp32        # tf_agree 361/361
-build/vits_check_free --root OUT                    # free_packed_vs_fp32 corr 0.959881
-build/vits_check_free --root OUT --fp32 \
+build/tf_check   --root OUT                    # tf_agree 299/361
+build/tf_check   --root OUT --mode fp32        # tf_agree 361/361
+build/vits_check --root OUT                    # native_packed_vs_fp32 corr 0.959881
+build/vits_check --root OUT --fp32 \
     --graph OUT/work/fp32_full/vits_fp32_noiseless.onnx   # corr 1.000000
 ```
 

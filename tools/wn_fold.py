@@ -1,5 +1,3 @@
-# Provenance: copied from the PotatoAmika-era tts-engine tree
-# (work/wn_fold.py); already path-free (argv in/out), unchanged.
 # Needs onnxruntime (it evaluates the static closures with it).
 """Fold weight-norm subgraphs (g/v -> effective weight) feeding Conv/ConvTranspose.
 Each static ancestor closure is evaluated exactly with a mini ORT session."""
