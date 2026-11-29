@@ -12,14 +12,21 @@ fp32 graphs into the engine's runtime layout, offline (see
 `tools/CONVERT.md`); converted weights are never committed here.
 Synthesis semantics follow upstream, including the sampling
 controls (temperature, top_k, top_p, seed). Repetition penalty
-is not a host control: it is baked into the stage graph, whose
-penalized logits the host reads.
+is not a user control: it is baked into the stage graph, whose
+penalized logits the engine reads.
 
 The pipeline is upstream's: text frontend (G2P, plus BERT
 features for Chinese), reference encoding (HuBERT semantic
 features and the VITS prompt encoder), autoregressive GPT
 decode of semantic tokens, one VITS pass to a waveform, and a
 trim/gain/soft-clip output chain.
+
+The binary is `v2pp`, one process with three subcommands over
+a single in-process Host: `say` synthesizes one text to a wav,
+`serve` exposes an OpenAI-compatible speech API over HTTP, and
+`root` assembles a runtime root from converted assets and can
+register a voice by extracting its reference in-process. There
+is no resident protocol and no second process to drive.
 
 ## Reference modes
 
@@ -31,7 +38,7 @@ at runtime and the engine extracts the features on the spot.
 Both modes produce the same five tensors — ref_seq, ref_bert,
 ssl_content, ge, ge_advanced — and everything downstream of
 the features is one code path. A runtime extraction can be
-saved back as a pack (`"ref_save": true`, registered in a
+saved back as a pack (`v2pp say --ref-save`, registered in a
 sidecar index), so a voice extracted once can be reused as a
 pack forever.
 
@@ -46,7 +53,7 @@ soxr's response improves the embedding in isolation and makes
 ge worse end to end, so the plain Kaiser resampler stays.)
 English prompts take a zero ref_bert, as upstream does, so
 the English path needs no RoBERTa. The same ported chains
-also serve target text in the host frontend: English when
+also serve target text in the engine frontend: English when
 the assets are present (without them the frontend falls
 back to a simpler legacy G2P whose out-of-dictionary words
 degrade to letter spelling), and Chinese — phones plus
@@ -79,8 +86,8 @@ and recorded.
 
 ## Streaming
 
-With `"stream": true` the host runs the VITS front once, then
-decodes the vocoder in chunks of 25 tokens. The split has to
+With streaming (`v2pp say --stream`) the engine runs the VITS
+front once, then decodes the vocoder in chunks of 25 tokens. The split has to
 be at the decoder: the front aligns text and semantics
 globally, so slicing the semantic input is unsound, while the
 decoder is purely convolutional and exactly local. With 16
@@ -89,7 +96,7 @@ bit-exact against the one-shot result.
 
 ## Packaging
 
-`tools/make_release.sh` builds the host and packs a
+`tools/make_release.sh` builds v2pp and packs a
 tarball with the binary, the full source tree, and checksums.
 Only the AVX2 kernel file carries `-mavx2`/`-mfma` flags and
 there is no `-march=native` anywhere, so the binary runs on

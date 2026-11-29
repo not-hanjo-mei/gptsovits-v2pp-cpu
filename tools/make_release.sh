@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build a release tarball: prebuilt native-only tts_host plus the
+# Build a release tarball: prebuilt native-only v2pp binary plus the
 # full source tree (so the binary can be rebuilt anywhere).
 #
 #   tools/make_release.sh [output-dir]
@@ -8,7 +8,7 @@
 # only the AVX2 kernel TU is compiled with -mavx2/-mfma (the
 # product baseline); AVX-512 paths are runtime-dispatched, and
 # everything else is generic. No model weights are included --
-# the host needs a converted root directory at run time (see
+# the binary needs a converted root directory at run time (see
 # README.md).
 set -eu
 cd "$(dirname "$0")/.."
@@ -20,10 +20,10 @@ BUILD=$(mktemp -d)
 trap 'rm -rf "$BUILD"' EXIT
 
 cmake -S engine -B "$BUILD/b" -DCMAKE_BUILD_TYPE=Release > /dev/null
-cmake --build "$BUILD/b" -j 4 --target tts_host 2>&1 | tail -1
+cmake --build "$BUILD/b" -j 4 --target v2pp 2>&1 | tail -1
 
 mkdir -p "$BUILD/$NAME/bin"
-cp "$BUILD/b/tts_host" "$BUILD/$NAME/bin/"
+cp "$BUILD/b/v2pp" "$BUILD/$NAME/bin/"
 # Source tree: everything tracked, minus nothing -- a release the
 # user can rebuild with the README commands.
 mkdir -p "$BUILD/$NAME/src"
@@ -31,7 +31,7 @@ git archive HEAD | tar -x -C "$BUILD/$NAME/src"
 cat > "$BUILD/$NAME/RELEASE.txt" <<EOF
 gptsovits-v2pp-cpu $VER (linux x86-64, AVX2 baseline)
 Built from git HEAD $(git rev-parse HEAD) on $(date -u +%Y-%m-%dT%H:%M:%SZ).
-bin/tts_host is the native engine build (no ONNX Runtime).
+bin/v2pp is the native engine build (no ONNX Runtime).
 Rebuild: cmake -S src/engine -B build && cmake --build build -j 4
 No model weights are included. See src/README.md for what a
 runtime root directory must contain.

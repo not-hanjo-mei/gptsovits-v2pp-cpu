@@ -67,10 +67,13 @@ Build:
 
 ```sh
 cmake -S engine -B build
-cmake --build build -j 4        # produces build/tts_host
+cmake --build build -j 4        # produces build/v2pp
 ```
 
-`tts_host` needs a **root directory** holding the converted model
+`v2pp` is one binary with three subcommands: `say` (one-shot
+synthesis), `serve` (an OpenAI-compatible speech API) and `root`
+(assemble a runtime root, optionally registering a voice). All
+three need a **root directory** holding the converted model
 assets: the graph packs under `wo-packs/` and `host/packed_graphs/`,
 frontend data under `host/data/`, reference packs under
 `host/refpacks/`, and — only for runtime extraction — the assets
@@ -83,43 +86,46 @@ the script chain in [`tools/`](tools/) then turns the fp32 graphs
 into the runtime layout above, including the W4 packs — see
 [tools/CONVERT.md](tools/CONVERT.md).
 
-Run:
-
 ```sh
-build/tts_host --root /path/to/root --outdir out
+# one-shot synthesis (a pack tag, or a runtime-extracted reference)
+build/v2pp say --root /path/to/root --out out.wav "This is a test."
+build/v2pp say --root /path/to/root --out out.wav --ref-wav ref.wav --ref-text "参考文本。" "要合成的文本。"
+
+# OpenAI-compatible API: POST /v1/audio/speech, GET /v1/models, GET /healthz
+build/v2pp serve --root /path/to/root --addr :8080
+
+# assemble a root from converted assets; --voice-name also extracts
+# the reference in-process and registers it under that name
+build/v2pp root --from /path/to/assets --out /path/to/root
+build/v2pp root --from /path/to/assets --out /path/to/root --voice-name myvoice --ref-wav ref.wav --ref-text "参考文本。"
 ```
 
-The host speaks JSON lines on stdin/stdout: one request per line,
-one result line per request with the output wav path and timings.
+## Synthesis controls
 
-```json
-{"text": "This is a test.", "tag": "neutral1", "seed": 42}
-```
+The `say` flags (the API takes the same controls in its request
+body where OpenAI's shape has them):
 
-## Request fields
-
-| Field | Default | Meaning |
+| Flag | Default | Meaning |
 | --- | --- | --- |
-| `text` | — | Text to synthesize (Chinese or English) |
-| `tag` | `neutral1` | Reference pack to speak with |
-| `seed` | 42 | Sampling seed |
-| `top_k` / `top_p` / `temperature` | 20 / 0.9 / 0.85 | Sampling controls |
-| `greedy` | `false` | Greedy decoding instead of sampling |
-| `stream` | `false` | Emit audio in 25-token chunks (`reqNNN.pcm`) |
-| `chunk_tokens` | 25 | Tokens per streaming chunk (with `stream`) |
-| `chunk_ctx` | 8 | Context tokens on each side of a streaming chunk (with `stream`) |
-| `ref_wav` + `ref_text` | — | Extract the reference at runtime instead of using `tag` |
-| `ref_lang` | `"zh"` | Prompt language for runtime extraction (`"zh"` or `"en"`) |
-| `ref_save` | `false` | Also save a runtime-extracted reference as a reusable pack |
-| `deess` / `softclip` | `true` | Output-stage de-esser and soft clip toggles |
+| `--voice` | `neutral1` | Reference pack to speak with |
+| `--seed` | 42 | Sampling seed |
+| `--top-k` / `--top-p` / `--temperature` | 20 / 0.9 / 0.85 | Sampling controls |
+| `--greedy` | off | Greedy decoding instead of sampling |
+| `--stream` | off | Stream decoder chunks to `<out>.pcm` as they land |
+| `--chunk-tokens` | 25 | Tokens per streaming chunk (with `--stream`) |
+| `--chunk-ctx` | 8 | Context tokens on each side of a streaming chunk (with `--stream`) |
+| `--ref-wav` + `--ref-text` | — | Extract the reference at runtime instead of using `--voice` |
+| `--ref-lang` | `zh` | Prompt language for runtime extraction (`zh` or `en`) |
+| `--ref-save` | off | Also save a runtime-extracted reference as a reusable pack |
+| `--no-deess` / `--no-softclip` | — | Bypass the output-stage de-esser / soft clip |
 
 Runtime-extracted references are cached by content hash. With
-`ref_save`, the pack lands in `host/refpacks/` and later requests
-can use it as `"tag": "rt:<hash>"`.
+`--ref-save`, the pack lands in `host/refpacks/` and later runs
+can use it as `--voice rt:<hash>`.
 
 The output stage is a split-band de-esser (halved strength: slope
 1.0, cap 5 dB) plus an air shelf and a soft clip. It can be bypassed
-per request with `"deess": false`.
+per request with `--no-deess`.
 
 ## License
 
