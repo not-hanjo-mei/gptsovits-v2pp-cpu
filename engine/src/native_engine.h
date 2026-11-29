@@ -100,6 +100,11 @@ class Plan {
     // encoder/first, vits), so steady RSS tracks concurrently-live
     // memory instead of the sum of per-phase peaks.
     void release_arena();
+    // Restart this plan's graph-internal noise stream (the counter
+    // behind RandomNormalLike) from its beginning. The host calls
+    // this once per request so a request's noise never depends on
+    // what the process synthesized before it.
+    void reset_rng();
     const std::vector<std::string>& input_names() const { return in_names_; }
     const std::vector<std::string>& output_names() const { return out_names_; }
     size_t arena_bytes() const { return arena_bytes_; }

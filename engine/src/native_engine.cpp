@@ -6636,6 +6636,11 @@ void Plan::release_arena() {
     arena_bytes_ = 0;
 }
 
+void Plan::reset_rng() {
+    Impl& im = *std::static_pointer_cast<Impl>(impl_);
+    im.rng_ctr = 0;
+}
+
 // Fuse MATMUL -> SOFTMAX(last axis) -> MATMUL into one ATTN step
 // (the GPT attention block; 24 sites per stage plan, 24 in the
 // encoder and first-stage plans). The intermediate scores/probs
