@@ -3244,6 +3244,16 @@ void lower_node(Compiler& C, const onnxm::Node& n) {
     auto reg_out = [&](int idx, int v) { C.reg(n.outputs[idx], v); };
     auto fail_op = [&](const std::string& m) { fail("op " + op + " (" + n.name + "): " + m); };
 
+    // The packed custom ops live in the "v2pp" domain; that string is
+    // part of the graph format. A packed op under any other domain is
+    // an old-format (or foreign) graph: refuse it instead of silently
+    // executing it.
+    if ((op == "PackedMatMul" || op == "PackedConv" || op == "PackedConvTranspose" ||
+         op == "PackedGather") &&
+        n.domain != "v2pp")
+        fail_op("custom op domain must be \"v2pp\", got \"" + n.domain +
+                "\" (old-format graph; re-convert the root)");
+
     // ---- Constant / Shape / Identity ----
     if (op == "Constant") {
         auto* t = n.attr("value");
