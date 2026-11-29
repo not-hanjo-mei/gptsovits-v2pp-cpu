@@ -2,7 +2,7 @@
 
 For each decoder graph (first stage / stage), every MatMul or Gemm whose
 weight initializer comes from the W4 pack is replaced by a custom op
-    potato::PackedMatMul(X, <name>__pk, <name>__sc[, <name>__ze][, bias])
+    v2pp::PackedMatMul(X, <name>__pk, <name>__sc[, <name>__ze][, bias])
 and the weight initializer is dropped; packed bytes / scales / zeros become
 graph inputs, fed at runtime from one shared pool (the two graphs' decoder
 weights are byte-identical, so the pool dedupes them).
@@ -99,7 +99,7 @@ def main():
                     helper.make_attribute("has_bias", 1 if len(inputs) > (4 if is_w4 else 3) else 0),
                 ]
                 new_nodes.append(helper.make_node("PackedMatMul", inputs, list(node.output),
-                                                  name=node.name + "_packed", domain="potato",
+                                                  name=node.name + "_packed", domain="v2pp",
                                                   **{a.name: helper.get_attribute_value(a) for a in nattrs}))
                 packed_inputs.append({
                     "tensor": wname, "mode": mode, "rows": rows, "cols": cols,
@@ -145,8 +145,8 @@ def main():
 
         # Register the custom domain.
         have = {(o.domain, o.version) for o in model.opset_import}
-        if ("potato", 1) not in have:
-            model.opset_import.append(helper.make_opsetid("potato", 1))
+        if ("v2pp", 1) not in have:
+            model.opset_import.append(helper.make_opsetid("v2pp", 1))
 
         # NOTE: the source templates themselves fail onnx.checker (a graph
         # input value_info without type) while ORT loads them fine, so instead

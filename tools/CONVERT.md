@@ -96,7 +96,7 @@ the first failure stops the run and names the stage):
 | fold | `fold_transpose.py`, `wn_fold.py` | fold constant transposes (GPT graphs) and weight-norm closures (vits) -> `work/folded/`; the stage decoder's template is the **logits variant**, saved under the plain name, so the packed stage graph exposes `logits_penalized` (the host's sampler reads it) |
 | quant_gpt | `quant_wo.py` | GPT W4 packs (group-64 asymmetric RTN) + `wo-packs/manifest.json` + baked graphs in `work/wo_graphs/w4/` |
 | quant_vits | `vits_w4_hybrid.py` | vits hybrid "E" pack (enc_p + codebook at W8, rest W4) + `manifest_vits_w4hybrid.json` + baked E graph |
-| pack_gpt | `make_packed_graphs.py` | rewrite the two decoder graphs to `potato::PackedMatMul` -> `host/packed_graphs/` + sidecars |
+| pack_gpt | `make_packed_graphs.py` | rewrite the two decoder graphs to `v2pp::PackedMatMul` -> `host/packed_graphs/` + sidecars |
 | pack_vits | `make_packed_vits.py` | rewrite vits to PackedConv/PackedConvTranspose/PackedGather -> `host/packed_graphs/vits_wnfold.onnx` + sidecar (+ noiseless probe pair in `work/memopt/`) |
 | split_vits | `split_vits.py` | split the packed vits at the decoder boundary -> `vits_front.onnx` + `vits_dec.onnx` (streaming) |
 

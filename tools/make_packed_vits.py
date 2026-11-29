@@ -3,12 +3,12 @@
 
 Reads the folded vits graph + manifest_vits_w4hybrid.json (the
 shipping E hybrid pack) and rewrites every node that consumes a
-quantized weight into a potato-domain op that reads the packed bytes at
+quantized weight into a v2pp-domain op that reads the packed bytes at
 runtime:
 
-    Conv(weight)          -> potato::PackedConv
-    ConvTranspose(weight) -> potato::PackedConvTranspose
-    Gather(table)         -> potato::PackedGather
+    Conv(weight)          -> v2pp::PackedConv
+    ConvTranspose(weight) -> v2pp::PackedConvTranspose
+    Gather(table)         -> v2pp::PackedGather
 
 fp32-residual entries (biases, norms, the two emb_rel tables) stay baked
 fp32 initializers, exactly as the baked path restores them -- the packed
@@ -192,14 +192,14 @@ def main():
                     sys.exit(f"ConvTranspose {node.name}: auto_pad {at.get('auto_pad')} not supported")
                 nattrs["out_pad"] = at.get("output_padding", [0])[0]
             nn = helper.make_node(op, op_inputs, list(node.output),
-                                  name=node.name + "_packed", domain="potato", **nattrs)
+                                  name=node.name + "_packed", domain="v2pp", **nattrs)
         elif node.op_type == "Gather":
             axis = at.get("axis", 0)
             if axis != 0:
                 sys.exit(f"Gather {node.name}: axis {axis} != 0 not supported")
             ze_in = ins[2] if mode == 0 else ""
             nn = helper.make_node("PackedGather", [ins[0], ins[1], ze_in, node.input[1]], list(node.output),
-                                  name=node.name + "_packed", domain="potato",
+                                  name=node.name + "_packed", domain="v2pp",
                                   mode=mode, w_rows=rows, w_cols=cols,
                                   has_zero=1 if mode == 0 else 0)
         else:  # pragma: no cover - inventory check above already exits
