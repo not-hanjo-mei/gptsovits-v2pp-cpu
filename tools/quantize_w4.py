@@ -15,7 +15,8 @@ stops the pipeline and names the stage):
                  -> OUT/work/folded/
   2. quant_gpt   quant_wo.py -> OUT/wo-packs/{gpt_*_w4.npz,manifest.json}
                  + baked graphs in OUT/work/wo_graphs/w4/
-  3. quant_vits  vits_w4_hybrid.py -> OUT/wo-packs/sovits_vits_w4hybrid.npz
+  3. quant_vits  vits_w4_hybrid.py (dec+flow raised to W8)
+                 -> OUT/wo-packs/sovits_vits_w4hybrid.npz
                  + manifest_vits_w4hybrid.json + baked E graph
   4. pack_gpt    make_packed_graphs.py -> OUT/host/packed_graphs/ (GPT)
   5. pack_vits   make_packed_vits.py -> OUT/host/packed_graphs/vits_wnfold.onnx
@@ -162,8 +163,14 @@ def main():
     run_stage("quant_gpt", [py, os.path.join(TOOLS, "quant_wo.py"),
                             "--folded", folded, "--packs", packs,
                             "--baked", os.path.join(out, "work", "wo_graphs")])
+    # Shipped vits precision map (2026-11-29 quality pass): the hybrid's
+    # base map with dec and flow raised to W8, i.e. every packed vits
+    # tensor at W8. vits packed corr 0.968016 vs 0.959881 for the base
+    # map, at +18.4 MiB of pack. A leaner variant, --raise dec_res=w8
+    # alone, measures 0.965138 at +9.4 MiB.
     run_stage("quant_vits", [py, os.path.join(TOOLS, "vits_w4_hybrid.py"),
                              "--src", vits_wnfold, "--packs", packs,
+                             "--raise", "dec=w8", "--raise", "flow=w8",
                              "--bake-out", baked_e])
     run_stage("pack_gpt", [py, os.path.join(TOOLS, "make_packed_graphs.py"),
                            "--folded", folded, "--packs", packs,
@@ -186,7 +193,7 @@ def main():
     print("\ngates:")
     print(f"  tf_check_free    --root {out}                      (expect tf_agree 299/361)")
     print(f"  tf_check_free    --root {out} --mode fp32          (expect 361/361)")
-    print(f"  vits_check_free  --root {out}                      (expect corr 0.959881)")
+    print(f"  vits_check_free  --root {out}                      (expect corr 0.968016)")
     print(f"  vits_check_free  --root {out} --fp32 --graph {out}/work/fp32_full/vits_fp32_noiseless.onnx"
           f"  (expect corr 1.000000)")
 
