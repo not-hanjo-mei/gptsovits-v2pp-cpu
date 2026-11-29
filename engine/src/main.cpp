@@ -339,7 +339,7 @@ struct HostOptions {
 
 struct Request {
     std::string text;
-    std::string tag = "neutral1";
+    std::string tag;
     std::string ref_wav;               // runtime reference: wav path ...
     std::string ref_text;              // ... and its transcript
     std::string ref_lang = "zh";       // "zh" | "en" ("english"/"chinese" also accepted)
@@ -633,8 +633,11 @@ struct Host {
                 notes.push_back("runtime-extracted reference from " + ref_wav +
                                 (ref_save ? ", saved as a pack" : ""));
             } else {
-                if (find_tag_file(tag).empty()) { tag_used = "neutral1"; notes.push_back("tag '" + tag + "' missing, fell back to neutral1"); }
-                refp = &get_ref(tag_used);
+                if (tag.empty())
+                    throw std::runtime_error("no reference: give a reference pack tag or ref_wav + ref_text");
+                if (find_tag_file(tag).empty())
+                    throw std::runtime_error("reference pack not found: " + tag);
+                refp = &get_ref(tag);
             }
             const auto& ref = *refp;
 
@@ -1068,7 +1071,7 @@ static int cmd_say(const std::vector<std::string>& argv) {
     if (a.help) {
         std::cerr <<
             "usage: v2pp say --root R --out out.wav [flags] <text...>\n"
-            "  --voice TAG          reference pack tag (default neutral1)\n"
+            "  --voice TAG          reference pack tag (required unless --ref-wav is given)\n"
             "  --ref-wav F --ref-text T [--ref-lang zh|en] [--ref-save]\n"
             "                       extract the reference at runtime instead of --voice\n"
             "  --seed N             sampling seed (default 42)\n"
@@ -1091,6 +1094,9 @@ static int cmd_say(const std::vector<std::string>& argv) {
     std::string ref_text = arg_str(a, "ref-text", "");
     if (!ref_wav.empty() && ref_text.empty())
         throw std::runtime_error("--ref-text is required with --ref-wav");
+    std::string voice = arg_str(a, "voice", "");
+    if (ref_wav.empty() && voice.empty())
+        throw std::runtime_error("--voice is required (or give --ref-wav and --ref-text)");
 
     Host host;
     host.load(root, engine_opts(a));
@@ -1104,7 +1110,7 @@ static int cmd_say(const std::vector<std::string>& argv) {
         rq.ref_lang = arg_str(a, "ref-lang", "zh");
         rq.ref_save = a.on.count("ref-save") > 0;
     } else {
-        rq.tag = arg_str(a, "voice", "neutral1");
+        rq.tag = voice;
     }
     rq.greedy = a.on.count("greedy") > 0;
     rq.top_k = (int)arg_ll(a, "top-k", 20);
@@ -1267,7 +1273,14 @@ static void handle_http(Host& host, int fd, const HttpRequest& rq) {
         return;
     }
     std::string voice = body.find("voice") ? body.find("voice")->as_str() : "";
-    if (voice.empty()) voice = "neutral1";
+    if (voice.empty()) {
+        send_api_error(fd, 400, "voice is required");
+        return;
+    }
+    if (host.find_tag_file(voice).empty()) {
+        send_api_error(fd, 404, "reference pack not found: " + voice);
+        return;
+    }
     Request srq;
     srq.text = input;
     srq.tag = voice;
@@ -1277,9 +1290,9 @@ static void handle_http(Host& host, int fd, const HttpRequest& rq) {
         send_api_error(fd, 502, res.error);
         return;
     }
-    // Notes are diagnostics now, not failures: the in-process
-    // result carries a real error field, so a request that fell
-    // back (e.g. an unknown voice tag) still serves its audio.
+    // Notes are diagnostics, not failures: the in-process result
+    // carries a real error field, and the voice was validated
+    // above, so notes never mask a bad request.
     for (auto& n : res.notes) std::cerr << "v2pp serve: note: " << n << "\n";
     if (format == "pcm") {
         auto b = pcm16_bytes(res.samples.data(), res.samples.size());
@@ -1514,7 +1527,7 @@ static void usage() {
         "v2pp - command line tool for the gptsovits-v2pp-cpu engine\n"
         "\n"
         "usage:\n"
-        "  v2pp say   --root R --out out.wav [--voice neutral1] [--seed 42] [--greedy] <text>\n"
+        "  v2pp say   --root R --out out.wav [--voice <pack>] [--seed 42] [--greedy] <text>\n"
         "  v2pp say   --root R --out out.wav --ref-wav ref.wav --ref-text \"...\" [--ref-lang en] <text>\n"
         "  v2pp serve --root R [--addr :8080]\n"
         "  v2pp root  --from ASSETS --out ROOT [--voice-name NAME --ref-wav ref.wav --ref-text \"...\" [--ref-lang zh]]\n"
