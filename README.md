@@ -53,10 +53,31 @@ divided by audio duration; lower is better.
 | This engine, fp32 | 0.84 | 2,621 MB |
 | Upstream GPT-SoVITS (PyTorch 2.7 CPU) | 0.97–0.99 | 5,056 MB |
 
+### Pack variants
+
+The W4 packs come in two quantizations, and the conversion chain
+can also promote tensors to W8. Measured on the same box in one
+time window, blocks interleaved so load drift lands on all three:
+`serve`, 4 threads, de-esser on, median of 6 rounds per cell, two
+English sentences. Absolute RTF moves with the shared box's load;
+the ratios are the comparable part.
+
+| Packs | GPT tf | VITS corr | Wall (canon / Peter) | RTF (canon / Peter) | Serve peak RSS |
+| --- | ---: | ---: | --- | --- | ---: |
+| RTN W4 | 299/361 | 0.959881 | 2.38 s / 2.71 s | 1.07 / 0.92 | 531 MB |
+| GPTQ W4 (shipped) | 320/361 | 0.963919 | 2.76 s / 3.13 s | 1.15 / 1.22 | 582 MB |
+| W8-promoted | 352/361 | 0.968016 | 4.56 s / 5.01 s | 1.78 / 1.72 | 634 MB |
+
+Per-step cost is identical across the three (same format, same
+kernels; verified on fixed teacher-forced steps). The differences
+come from the lengths each pack generates under sampling and, for
+W8, from wider weight traffic: the GPTQ W4 packs run about 1.6×
+faster than the W8 packs at a small quality cost.
+
 Correctness is gated against the reference implementations: GPT
-teacher-forced token agreement is 361/361 at fp32 and 299/361 on
-the W4 tier; VITS waveform correlation against the fp32 reference
-is 1.000000 (fp32) and 0.959881 (W4). The Chinese and English G2P
+teacher-forced token agreement is 361/361 at fp32 and 320/361 on
+the shipped W4 tier; VITS waveform correlation against the fp32
+reference is 1.000000 (fp32) and 0.963919 (W4). The Chinese and English G2P
 ports match their upstream oracles exactly on their test corpora
 (98/98 and 36/36 texts, every stage). Design notes are in
 [DESIGN.md](DESIGN.md).
