@@ -2040,6 +2040,12 @@ int64_t eeval(const EP& e, const std::vector<int64_t>& sv) {
     }
     return 0;
 }
+// Symbol set an expression reads (bind-cache dependency masks).
+static uint64_t expr_sym_mask(const EP& e) {
+    if (!e) return 0;
+    uint64_t m = e->k == Expr::S ? (1ull << e->sym) : 0;
+    return m | expr_sym_mask(e->a) | expr_sym_mask(e->b) | expr_sym_mask(e->d);
+}
 bool eseq(const EP& x, const EP& y) {
     if (x == y) return true;
     if (!x || !y || x->k != y->k) return false;
@@ -2244,6 +2250,35 @@ struct Impl {
     std::vector<size_t> boff_w, boff_o;
     std::vector<RT> bsin, bsout;
     Scratch bsc;
+    // Bind cache for repeated runs of the same plan (the decode
+    // loop binds a stage plan 60+ times per request with identical
+    // input shapes and only the sequence-length symbols moving).
+    // A value's bind product (concrete shape, SYMVAL contents,
+    // arena offset, view descriptor) is a pure function of the
+    // symbol values and the input shapes, so on a later run only
+    // the values whose dependency closure touches a changed
+    // symbol are recomputed; the rest persist in the bind
+    // workspace above. The arena is planned with headroom on
+    // symbol-dependent sizes, so a plan stays valid while real
+    // sizes fit inside it; any overflow replans. All of this is
+    // bookkeeping: the values an op reads are unchanged, so
+    // results are bit-identical. Dropped by release_arena() and
+    // by set_kv_cache / set_packed_lookup.
+    bool bc_checked = false;    // eligibility + dependency masks computed
+    bool bc_eligible = false;   // no dyn/seq values, nsyms <= 64
+    bool bc_valid = false;      // a full bind's product is cached
+    std::vector<int64_t> bc_prev_sv;
+    std::vector<std::vector<int64_t>> bc_prev_in_shapes;
+    std::vector<char> bc_prev_in_present;
+    std::vector<uint64_t> bc_dep;        // per value: symbols its bind product depends on
+    std::vector<char> bc_meta_hard;      // per view: a meta is a step output or an input
+    std::vector<char> bc_view_mat;       // per view: last full bind materialized it
+    std::vector<char> bc_is_deferred;    // per view: deferred at the last full bind
+    std::vector<char> bc_in_body;        // in_body flags from the last full bind
+    std::vector<int64_t> bc_plan_size;   // per value: arena size the live plan reserved
+    size_t bc_arena_total = 0, bc_out_total = 0;
+    std::vector<char> bc_dirty;          // scratch: per-run dirtiness
+    uint64_t bc_seen_gen = ~0ull;        // Plan bind generation last seen
     PackedLookup lookup;
     int next_uid = 0;
     // Sequence values at run time, parallel to bres.
@@ -6651,6 +6686,7 @@ void Plan::release_arena() {
     std::vector<uint8_t>().swap(im.arena);
     std::vector<uint8_t>().swap(im.out_arena);
     arena_bytes_ = 0;
+    im.bc_valid = false;  // cached bind offsets point into these arenas
 }
 
 void Plan::reset_rng() {
@@ -6764,6 +6800,67 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
     im.lookup = lookup_;
     static const bool no_kv = std::getenv("V2PP_NO_KV") != nullptr;
     im.kv = no_kv ? nullptr : kv_cache_;
+    if (bind_gen_ != im.bc_seen_gen) {
+        im.bc_valid = false;
+        im.bc_seen_gen = bind_gen_;
+    }
+    if (!im.bc_checked) {
+        // Bind-cache eligibility + dependency masks, computed once
+        // from the compiled plan (see the Impl fields). Dependency
+        // of a value = the symbols its shape expressions (and, for
+        // SYMVALs, its element expressions) read, closed over view
+        // bases and view metas.
+        im.bc_checked = true;
+        int nv0 = (int)im.vals.size();
+        bool ok = im.nsyms <= 64;
+        for (auto& v : im.vals)
+            if (v.kind == Value::RT && (v.dyn || v.is_seq)) ok = false;
+        // Loop/If bodies can carry shapes decided by tensor
+        // values, not only by symbols: stay on the full bind.
+        for (auto& s : im.steps)
+            if (s.k == SK::LOOP || s.k == SK::IF) ok = false;
+        im.bc_eligible = ok;
+        if (ok) {
+            im.bc_dep.assign(nv0, 0);
+            im.bc_meta_hard.assign(nv0, 0);
+            im.bc_view_mat.assign(nv0, 0);
+            im.bc_plan_size.assign(nv0, 0);
+            for (int i = 0; i < nv0; i++) {
+                const Value& v = im.vals[i];
+                uint64_t m = 0;
+                for (auto& e : v.rshape) m |= expr_sym_mask(e);
+                if (v.kind == Value::SYMVAL)
+                    for (auto& e : v.selems) m |= expr_sym_mask(e);
+                im.bc_dep[i] = m;
+            }
+            for (int pass = 0; pass < 8; pass++) {
+                bool any = false;
+                for (int i = 0; i < nv0; i++) {
+                    const Value& v = im.vals[i];
+                    if (v.kind != Value::RT || v.view_kind == 0) continue;
+                    uint64_t m = im.bc_dep[i];
+                    if (v.base >= 0) m |= im.bc_dep[v.base];
+                    for (int mm : {v.meta0, v.meta1, v.meta2, v.meta3})
+                        if (mm >= 0) m |= im.bc_dep[mm];
+                    if (m != im.bc_dep[i]) { im.bc_dep[i] = m; any = true; }
+                }
+                if (!any) break;
+            }
+            for (int i = 0; i < nv0; i++) {
+                const Value& v = im.vals[i];
+                if (v.kind != Value::RT || v.view_kind == 0) continue;
+                // A meta produced by a step (or fed as an input)
+                // carries data, not just shape: a view reading it
+                // must be re-resolved on every run.
+                bool hard = false;
+                for (int mm : {v.meta0, v.meta1, v.meta2, v.meta3})
+                    if (mm >= 0 && im.vals[mm].kind == Value::RT &&
+                        (im.vals[mm].def_step >= 0 || im.vals[mm].is_input))
+                        hard = true;
+                im.bc_meta_hard[i] = hard;
+            }
+        }
+    }
     static const bool prof_run = std::getenv("V2PP_PROFILE") != nullptr;
     auto run_t0 = std::chrono::steady_clock::now();
     int nv = (int)im.vals.size();
@@ -6791,6 +6888,7 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
     // Capacity grows at bind time only, before any RT of this run
     // points into the buffer.
     std::vector<char> kv_out;
+    bool kv_copied = false;  // a past was copied in below: bind fully
     if (im.kv && !im.kv_pairs.empty()) {
         if (im.kv->slots.size() < im.kv_pairs.size()) im.kv->slots.resize(im.kv_pairs.size());
         kv_out.assign(nv, 0);
@@ -6804,6 +6902,7 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
                 int64_t rows = t.shape.empty() ? 0 : t.shape[0];
                 int64_t rowf = rows > 0 ? t.numel() / rows : 0;
                 if (slot.len < 0 || slot.len != rows) {
+                    kv_copied = true;
                     // Initial capacity in rows; the cache grows
                     // from here as the sequence lengthens.
                     static const int64_t init_cap = 1024;
@@ -6877,6 +6976,18 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
         res[vid] = r;
         done[vid] = 1;
     }
+    // Bind-cache fast path decision: the cached bind product is
+    // reusable when the plan is eligible, a full bind is cached,
+    // the input shapes/presence are unchanged, and no KV past was
+    // copied in above. Dirtiness (below) then limits recomputation
+    // to values whose dependency closure touches a changed symbol.
+    bool shapes_same = false;
+    if (im.bc_valid) {
+        shapes_same = im.bc_prev_in_shapes.size() == inputs.size();
+        for (size_t i = 0; shapes_same && i < inputs.size(); i++)
+            shapes_same = im.bc_prev_in_present[i] == (inputs[i].data != nullptr) &&
+                          im.bc_prev_in_shapes[i] == inputs[i].shape;
+    }
     for (int s = 0; s < im.nsyms; s++) {
         auto [vid, dim] = im.sym_origin[s];
         // Placeholder symbols (origin -1: split sizes, dyn expand
@@ -6885,15 +6996,47 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
         sv[s] = (vid < 0 || dim < 0) ? 0
                 : (dim < (int)res[vid].shape.size() ? res[vid].shape[dim] : 0);
     }
+    const bool fast = im.bc_valid && im.bc_eligible && shapes_same && !kv_copied;
+    const std::vector<char>& dirty = im.bc_dirty;
+    if (fast) {
+        uint64_t changed_mask = 0;
+        for (int s = 0; s < im.nsyms; s++)
+            if (sv[s] != im.bc_prev_sv[s]) changed_mask |= 1ull << s;
+        im.bc_dirty.assign(nv, 0);
+        for (int i = 0; i < nv; i++) {
+            const Value& v = im.vals[i];
+            im.bc_dirty[i] = ((im.bc_dep[i] & changed_mask) != 0) || v.is_input;
+        }
+        // View closure: a view is dirty when its base or any meta
+        // is, when a meta carries run data (bc_meta_hard), or when
+        // its last resolution materialized a copy (bc_view_mat).
+        for (int pass = 0; pass < 8; pass++) {
+            bool any = false;
+            for (int i = 0; i < nv; i++) {
+                const Value& v = im.vals[i];
+                if (im.bc_dirty[i] || v.kind != Value::RT || v.view_kind == 0) continue;
+                bool d = (v.base >= 0 && im.bc_dirty[v.base]) || im.bc_meta_hard[i] ||
+                         im.bc_view_mat[i];
+                for (int m : {v.meta0, v.meta1, v.meta2, v.meta3})
+                    if (!d && m >= 0 && im.bc_dirty[m]) d = true;
+                if (d) { im.bc_dirty[i] = 1; any = true; }
+            }
+            if (!any) break;
+        }
+    }
     // Consts and symbolic values. (sym_bufs is sized by the
     // workspace guard above; SYMVAL buffers are fully rewritten
     // below on every run.)
     for (int i = 0; i < nv; i++) {
         Value& v = im.vals[i];
         if (v.kind == Value::CONSTV) {
+            // Const descriptors never change; on a fast bind the
+            // cached one in res[] is still exact.
+            if (fast && !dirty[i]) { done[i] = 1; continue; }
             res[i] = tensor_of_const(v.ct);
             done[i] = 1;
         } else if (v.kind == Value::SYMVAL) {
+            if (fast && !dirty[i]) { done[i] = 1; continue; }
             auto& buf = im.sym_bufs[i];
             buf.resize((size_t)numel_of(v.sshape) * onnxm::elem_size(v.sdt));
             RT r;
@@ -6911,29 +7054,56 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
     for (int i = 0; i < nv; i++) {
         Value& v = im.vals[i];
         if (v.kind != Value::RT || v.is_seq) continue;
+        if (fast && !dirty[i]) continue;  // cached shape still exact
         cshape[i].clear();
         for (auto& e : v.rshape) cshape[i].push_back(eeval(e, sv));
     }
     // Values created inside Loop bodies: their views are resolved
     // per iteration by the runner, not here.
-    std::vector<char> in_body(nv, 0);
-    for (auto& s : im.steps)
-        if (s.k == SK::LOOP)
-            for (int i = s.lp_v0; i < s.lp_v1 && i < nv; i++) in_body[i] = 1;
+    std::vector<char> in_body;
+    if (fast) {
+        in_body = im.bc_in_body;
+    } else {
+        in_body.assign(nv, 0);
+        for (auto& s : im.steps)
+            if (s.k == SK::LOOP)
+                for (int i = s.lp_v0; i < s.lp_v1 && i < nv; i++) in_body[i] = 1;
+    }
     // Arena assignment for materialized RT values (not views / inputs).
     using Alloc = Impl::BAlloc;
     std::vector<Alloc>& allocs = im.ballocs;
-    allocs.clear();
-    for (int i = 0; i < nv; i++) {
-        Value& v = im.vals[i];
-        if (v.kind != Value::RT || v.view_kind != 0 || v.is_input) continue;
-        if (v.is_seq || v.dyn) continue;  // sequences live in bseqs; dyn buffers are execution-allocated
-        if (v.def_step == -2) continue;  // degenerate LN side output
-        if (!kv_out.empty() && kv_out[i]) continue;  // stateful KV present: cache-bound below
-        int64_t sz = 1;
-        for (auto d : cshape[i]) sz *= d;
-        sz *= (int64_t)onnxm::elem_size(v.dtype);
-        allocs.push_back({i, sz, std::max(v.def_step, 0), v.last_use, v.is_output});
+    // On a fast bind the previous plan stays in force while every
+    // alloc's real size still fits the size it was planned with
+    // (symbol-dependent sizes were planned with headroom).
+    bool replan = !fast;
+    if (fast) {
+        for (auto& a : allocs) {
+            int64_t sz = 1;
+            for (auto d : cshape[a.vid]) sz *= d;
+            sz *= (int64_t)onnxm::elem_size(im.vals[a.vid].dtype);
+            if (sz > im.bc_plan_size[a.vid]) { replan = true; break; }
+        }
+    }
+    if (replan) {
+        allocs.clear();
+        for (int i = 0; i < nv; i++) {
+            Value& v = im.vals[i];
+            if (v.kind != Value::RT || v.view_kind != 0 || v.is_input) continue;
+            if (v.is_seq || v.dyn) continue;  // sequences live in bseqs; dyn buffers are execution-allocated
+            if (v.def_step == -2) continue;  // degenerate LN side output
+            if (!kv_out.empty() && kv_out[i]) continue;  // stateful KV present: cache-bound below
+            int64_t sz = 1;
+            for (auto d : cshape[i]) sz *= d;
+            sz *= (int64_t)onnxm::elem_size(v.dtype);
+            // Headroom on symbol-dependent sizes: the plan then
+            // survives the sequence growth of later binds (the
+            // validity scan above replans on overflow). Bookkeeping
+            // only; descriptors carry the exact shapes.
+            int64_t planned = sz;
+            if (im.bc_eligible && im.bc_dep[i] != 0) planned += std::max<int64_t>(sz / 4, 4096);
+            allocs.push_back({i, planned, std::max(v.def_step, 0), v.last_use, v.is_output});
+            if (im.bc_eligible) im.bc_plan_size[i] = planned;
+        }
     }
     auto plan_arena = [&](std::vector<Alloc>& as, std::vector<uint8_t>& buf,
                           std::vector<size_t>& offs) {
@@ -6971,24 +7141,43 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
         if (buf.size() < total) buf.resize(total);
         return total;
     };
-    std::vector<Alloc>& work = im.bwork;
-    std::vector<Alloc>& outa = im.bouta;
-    work.clear();
-    outa.clear();
-    for (auto& a : allocs) (a.out ? outa : work).push_back(a);
     std::vector<size_t>& off_w = im.boff_w;
     std::vector<size_t>& off_o = im.boff_o;
-    size_t arena_total = plan_arena(work, im.arena, off_w);
-    size_t out_total = plan_arena(outa, im.out_arena, off_o);
-    arena_bytes_ = arena_total + out_total;
-    for (auto& a : allocs) {
-        RT r;
-        r.dtype = im.vals[a.vid].dtype;
-        r.shape = cshape[a.vid];
-        r.strides = rowmajor(r.shape);
-        r.p = (a.out ? im.out_arena.data() + off_o[a.vid] : im.arena.data() + off_w[a.vid]);
-        res[a.vid] = r;
-        done[a.vid] = 1;
+    if (replan) {
+        std::vector<Alloc>& work = im.bwork;
+        std::vector<Alloc>& outa = im.bouta;
+        work.clear();
+        outa.clear();
+        for (auto& a : allocs) (a.out ? outa : work).push_back(a);
+        size_t arena_total = plan_arena(work, im.arena, off_w);
+        size_t out_total = plan_arena(outa, im.out_arena, off_o);
+        arena_bytes_ = arena_total + out_total;
+        im.bc_arena_total = arena_total;
+        im.bc_out_total = out_total;
+        for (auto& a : allocs) {
+            RT r;
+            r.dtype = im.vals[a.vid].dtype;
+            r.shape = cshape[a.vid];
+            r.strides = rowmajor(r.shape);
+            r.p = (a.out ? im.out_arena.data() + off_o[a.vid] : im.arena.data() + off_w[a.vid]);
+            res[a.vid] = r;
+            done[a.vid] = 1;
+        }
+    } else {
+        // Plan reused: offsets and clean descriptors persist;
+        // only dirty allocs get a fresh descriptor (same offset,
+        // new exact shape).
+        arena_bytes_ = im.bc_arena_total + im.bc_out_total;
+        for (auto& a : allocs) {
+            if (!dirty[a.vid]) { done[a.vid] = 1; continue; }
+            RT r;
+            r.dtype = im.vals[a.vid].dtype;
+            r.shape = cshape[a.vid];
+            r.strides = rowmajor(r.shape);
+            r.p = (a.out ? im.out_arena.data() + off_o[a.vid] : im.arena.data() + off_w[a.vid]);
+            res[a.vid] = r;
+            done[a.vid] = 1;
+        }
     }
     // Stateful KV presents: views into the cache buffers at the
     // new length (cshape already resolved it from the past view).
@@ -7164,11 +7353,43 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
         Value& v = im.vals[i];
         if (v.kind != Value::RT || v.view_kind == 0 || done[i]) continue;
         if (in_body[i]) continue;  // resolved per iteration by the runner
+        if (fast) {
+            // Deferred-ness is structural (bind_ready reads only
+            // compiled flags), so the cached classification holds;
+            // clean views keep their persisted descriptor.
+            if (im.bc_is_deferred[i]) {
+                deferred_views.push_back(i);
+                continue;
+            }
+            if (!dirty[i]) { done[i] = 1; continue; }
+            size_t vb0 = im.view_blocks.size();
+            resolve_view(i);
+            if (im.view_blocks.size() > vb0) im.bc_view_mat[i] = 1;
+            continue;
+        }
         if (!bind_ready(i)) {
             deferred_views.push_back(i);
             continue;
         }
+        size_t vb0 = im.view_blocks.size();
         resolve_view(i);
+        if (im.bc_eligible) im.bc_view_mat[i] = im.view_blocks.size() > vb0 ? 1 : 0;
+    }
+    // A full bind refreshes the cached bind state (a fast bind
+    // leaves it untouched: it consumed it, and its dirty set was
+    // derived from exactly this state).
+    if (!fast && im.bc_eligible) {
+        im.bc_prev_sv = sv;
+        im.bc_prev_in_shapes.assign(inputs.size(), {});
+        im.bc_prev_in_present.assign(inputs.size(), 0);
+        for (size_t i = 0; i < inputs.size(); i++) {
+            im.bc_prev_in_shapes[i] = inputs[i].shape;
+            im.bc_prev_in_present[i] = inputs[i].data != nullptr;
+        }
+        im.bc_in_body = in_body;
+        im.bc_is_deferred.assign(nv, 0);
+        for (int dv : deferred_views) im.bc_is_deferred[dv] = 1;
+        im.bc_valid = true;
     }
     // Execute steps. V2PP_PROFILE=1 accumulates wall time per step kind
     // across all plans in the process and prints a table at exit.

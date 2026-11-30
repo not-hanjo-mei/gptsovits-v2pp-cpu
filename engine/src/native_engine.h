@@ -67,7 +67,7 @@ class Plan {
     // exact fp32 comparison).
     static std::shared_ptr<Plan> compile(const onnxm::Graph& g, std::string label,
                                          bool fp16_weights = false);
-    void set_packed_lookup(PackedLookup fn) { lookup_ = std::move(fn); }
+    void set_packed_lookup(PackedLookup fn) { lookup_ = std::move(fn); bind_gen_++; }
     // Attach a shared KV cache. Plans compiled from a graph with
     // feedback pairs (Concat(graph_input, new_slice) -> graph
     // output, axis 0 -- the GPT stage graphs' past/present) keep
@@ -79,7 +79,7 @@ class Plan {
     // on the first run (copied in), then passes them as missing.
     // A fresh cache per request resets the state. Plans without a
     // cache attached behave exactly as before.
-    void set_kv_cache(std::shared_ptr<KvCache> c) { kv_cache_ = std::move(c); }
+    void set_kv_cache(std::shared_ptr<KvCache> c) { kv_cache_ = std::move(c); bind_gen_++; }
 
     struct Instance;
     // Bind inputs (name -> tensor) and run. Outputs reference instance
@@ -113,6 +113,9 @@ class Plan {
   private:
     PackedLookup lookup_;
     std::shared_ptr<KvCache> kv_cache_;
+    // Bumped by the setters above; run_vec drops its bind cache
+    // when the generation moves (see the bind cache in the Impl).
+    uint64_t bind_gen_ = 0;
     std::vector<std::string> in_names_, out_names_;
     size_t arena_bytes_ = 0;
     size_t n_steps_ = 0;
