@@ -7399,10 +7399,14 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
         resolve_view(i);
         if (im.bc_eligible) im.bc_view_mat[i] = im.view_blocks.size() > vb0 ? 1 : 0;
     }
-    // A full bind refreshes the cached bind state (a fast bind
-    // leaves it untouched: it consumed it, and its dirty set was
-    // derived from exactly this state).
-    if (!fast && im.bc_eligible) {
+    // Every bind refreshes the symbol/input snapshot the next
+    // bind diffs against: a fast bind rewrites the dirty values'
+    // bind product for THIS run's symbols, so the diff baseline
+    // must move with it (comparing against the last full bind
+    // would miss a symbol that left and returned). The structural
+    // classifications (deferred views, body values) are refreshed
+    // on full binds only; they cannot change between binds.
+    if (im.bc_eligible) {
         im.bc_prev_sv = sv;
         im.bc_prev_in_shapes.assign(inputs.size(), {});
         im.bc_prev_in_strides.assign(inputs.size(), {});
@@ -7414,10 +7418,12 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
             im.bc_prev_in_dtypes[i] = inputs[i].dtype;
             im.bc_prev_in_present[i] = inputs[i].data != nullptr;
         }
-        im.bc_in_body = in_body;
-        im.bc_is_deferred.assign(nv, 0);
-        for (int dv : deferred_views) im.bc_is_deferred[dv] = 1;
-        im.bc_valid = true;
+        if (!fast) {
+            im.bc_in_body = in_body;
+            im.bc_is_deferred.assign(nv, 0);
+            for (int dv : deferred_views) im.bc_is_deferred[dv] = 1;
+            im.bc_valid = true;
+        }
     }
     // Execute steps. V2PP_PROFILE=1 accumulates wall time per step kind
     // across all plans in the process and prints a table at exit.
