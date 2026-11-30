@@ -150,6 +150,15 @@ The output stage is a split-band de-esser (halved strength: slope
 1.0, cap 5 dB) plus an air shelf and a soft clip. It can be bypassed
 per request with `--no-deess`.
 
+## Acknowledgments
+
+Thank you to the authors and contributors of these projects:
+
+- [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS), by RVC-Boss and its contributors, defines the v2ProPlus model and its checkpoint format. This engine reimplements inference for that model in C++.
+- [Genie-TTS](https://github.com/High-Logic/Genie-TTS), by High-Logic, provides the converter that exports a checkpoint to ONNX graphs. The conversion chain in `tools/` starts from those graphs. Its frontend code and data were the reference for the C++ frontend ports.
+- [ruapu](https://github.com/nihui/ruapu), by nihui, detects CPU features at runtime. The engine uses it to select an instruction tier.
+- The Chinese frontend data comes from [g2pM](https://github.com/kakaobrain/g2pM), [jieba_fast](https://github.com/deepcs233/jieba_fast) and [pypinyin](https://github.com/mozillazg/python-pinyin). The export tools in this repo convert their data to the plain formats the engine reads.
+
 ## License
 
 [MIT](LICENSE). Model weights are not covered: none are distributed
