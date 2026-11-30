@@ -260,7 +260,7 @@ class ToneSandhi {
 
     static std::vector<std::string> bu_sandhi(const std::string& word, std::vector<std::string> finals) {
         jieba::detail::UStr u(word);
-        if (u.size() == 3 && u.cp[1] == 0x4E0D) {  // 不
+        if (u.size() == 3 && u.cp[1] == 0x4E0D) {  // bu4 (U+4E0D)
             if (finals.size() > 1) finals[1] = detail::tone_set(finals[1], '5');
         } else {
             for (size_t i = 0; i < u.size(); i++) {
@@ -321,7 +321,7 @@ class ToneSandhi {
         };
         int ge_idx = -1;
         for (size_t i = 0; i < n; i++)
-            if (u.cp[i] == 0x4E2A) { ge_idx = (int)i; break; }  // 个
+            if (u.cp[i] == 0x4E2A) { ge_idx = (int)i; break; }  // ge4 (U+4E2A)
         bool done = true;
         if (n >= 1 && last_in("吧呢哈啊呐噻嘛吖嗨哦哒额滴哩哟喽啰耶喔诶")) {
             set_last();
