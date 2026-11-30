@@ -169,6 +169,96 @@ int vits_tile_pick() {
 void vits_tile_override(int v) { vits_tile_ovr().store(v, std::memory_order_relaxed); }
 
 #if defined(__x86_64__)
+// ob == 4 specialization of the AVX2 tile: the eight accumulators
+// are named variables, so they stay in registers across the whole
+// chunk. The array-indexed form (acc[o][v] with a runtime o) makes
+// the compiler round-trip the accumulators through stack slots at
+// every input-row boundary (~26-30 cycles per row against 4 cycles
+// of FMA work per tap), which is most of the runtime at K=3.
+// Accumulation order per output element is unchanged (input channel
+// outer, tap inner, one FMA per term), so output is bit-identical.
+__attribute__((target("avx2,fma"))) static void conv_tile_avx2_ob4(
+    const float* Xn, int64_t L, const float* wbuf, int64_t C, int64_t Ci, int64_t K,
+    int64_t pad_l, int64_t dil, const float* bias, float* Yn, int64_t Lout, int64_t lt0,
+    int64_t lt_len, int64_t o0) {
+    alignas(32) float win[16 + 64];
+    alignas(32) float spill[4][16];
+    const int64_t span = (K - 1) * dil + 16;
+    const float* w0 = wbuf + (size_t)o0 * C;
+    const float* w1 = w0 + C;
+    const float* w2 = w1 + C;
+    const float* w3 = w2 + C;
+    for (int64_t tt0 = lt0; tt0 < lt0 + lt_len; tt0 += 16) {
+        int64_t tn = std::min<int64_t>(16, lt0 + lt_len - tt0);
+        __m256 a00 = _mm256_set1_ps(bias ? bias[o0] : 0.0f), a01 = a00;
+        __m256 a10 = _mm256_set1_ps(bias ? bias[o0 + 1] : 0.0f), a11 = a10;
+        __m256 a20 = _mm256_set1_ps(bias ? bias[o0 + 2] : 0.0f), a21 = a20;
+        __m256 a30 = _mm256_set1_ps(bias ? bias[o0 + 3] : 0.0f), a31 = a30;
+        const int64_t src0 = tt0 - pad_l;
+        const bool interior = tn == 16 && src0 >= 0 && src0 + span <= L;
+        const int64_t wn = tn + (K - 1) * dil;
+        for (int64_t i = 0; i < Ci; i++) {
+            const float* xi = Xn + (size_t)i * L;
+            const float* base;
+            if (interior) {
+                base = xi + src0;
+            } else {
+                for (int64_t w = 0; w < wn; w++) {
+                    int64_t s = src0 + w;
+                    win[w] = (s >= 0 && s < L) ? xi[s] : 0.0f;
+                }
+                base = win;
+            }
+            const float* wp0 = w0 + (size_t)i * K;
+            const float* wp1 = w1 + (size_t)i * K;
+            const float* wp2 = w2 + (size_t)i * K;
+            const float* wp3 = w3 + (size_t)i * K;
+            for (int64_t kk = 0; kk < K; kk++) {
+                const float* xvp = base + kk * dil;
+                __m256 x0 = _mm256_loadu_ps(xvp);
+                __m256 x1 = _mm256_loadu_ps(xvp + 8);
+                __m256 wv;
+                wv = _mm256_set1_ps(wp0[kk]);
+                a00 = _mm256_fmadd_ps(wv, x0, a00);
+                a01 = _mm256_fmadd_ps(wv, x1, a01);
+                wv = _mm256_set1_ps(wp1[kk]);
+                a10 = _mm256_fmadd_ps(wv, x0, a10);
+                a11 = _mm256_fmadd_ps(wv, x1, a11);
+                wv = _mm256_set1_ps(wp2[kk]);
+                a20 = _mm256_fmadd_ps(wv, x0, a20);
+                a21 = _mm256_fmadd_ps(wv, x1, a21);
+                wv = _mm256_set1_ps(wp3[kk]);
+                a30 = _mm256_fmadd_ps(wv, x0, a30);
+                a31 = _mm256_fmadd_ps(wv, x1, a31);
+            }
+        }
+        float* y0 = Yn + (size_t)o0 * Lout + tt0;
+        if (tn == 16) {
+            _mm256_storeu_ps(y0, a00);
+            _mm256_storeu_ps(y0 + 8, a01);
+            _mm256_storeu_ps(y0 + Lout, a10);
+            _mm256_storeu_ps(y0 + Lout + 8, a11);
+            _mm256_storeu_ps(y0 + 2 * Lout, a20);
+            _mm256_storeu_ps(y0 + 2 * Lout + 8, a21);
+            _mm256_storeu_ps(y0 + 3 * Lout, a30);
+            _mm256_storeu_ps(y0 + 3 * Lout + 8, a31);
+        } else {
+            _mm256_store_ps(spill[0], a00);
+            _mm256_store_ps(spill[0] + 8, a01);
+            _mm256_store_ps(spill[1], a10);
+            _mm256_store_ps(spill[1] + 8, a11);
+            _mm256_store_ps(spill[2], a20);
+            _mm256_store_ps(spill[2] + 8, a21);
+            _mm256_store_ps(spill[3], a30);
+            _mm256_store_ps(spill[3] + 8, a31);
+            for (int64_t o = 0; o < 4; o++) {
+                float* y = Yn + (size_t)(o0 + o) * Lout + tt0;
+                for (int64_t tt = 0; tt < tn; tt++) y[tt] = spill[o][tt];
+            }
+        }
+    }
+}
+
 // AVX2+FMA tile. Precondition (checked by the dispatcher): stride == 1
 // and (K-1)*dil <= 64. Tile shape is 4 output channels x 16 positions:
 // 8 accumulators + 2 position vectors + 1 broadcast = 11 live ymm,
@@ -183,6 +273,11 @@ __attribute__((target("avx2,fma"))) void conv_tile_avx2_intr(
     const float* Xn, int64_t L, const float* wbuf, int64_t C, int64_t Ci, int64_t K, int64_t pad_l,
     int64_t dil, const float* bias, float* Yn, int64_t Lout, int64_t lt0, int64_t lt_len,
     int64_t o0, int64_t ob) {
+    if (ob == 4) {
+        conv_tile_avx2_ob4(Xn, L, wbuf, C, Ci, K, pad_l, dil, bias, Yn, Lout, lt0, lt_len,
+                           o0);
+        return;
+    }
     alignas(32) float win[16 + 64];
     alignas(32) float spill[4][16];
     const int64_t span = (K - 1) * dil + 16;
@@ -300,6 +395,93 @@ __attribute__((target("avx2,fma"))) void conv_tile_avx2(
     conv_tile_avx2_intr(Xn, L, wbuf, C, Ci, K, pad_l, dil, bias, Yn, Lout, lt0, lt_len, o0, ob);
 }
 
+// ob == 4 specialization of the AVX-512 tile, same reasoning as
+// conv_tile_avx2_ob4: named accumulators stay in registers across
+// the input-channel loop instead of round-tripping through stack
+// slots at every row boundary. Accumulation order per output
+// element is unchanged, so output is bit-identical.
+__attribute__((target("avx512f"))) static void conv_tile_avx512_ob4(
+    const float* Xn, int64_t L, const float* wbuf, int64_t C, int64_t Ci, int64_t K,
+    int64_t pad_l, int64_t dil, const float* bias, float* Yn, int64_t Lout, int64_t lt0,
+    int64_t lt_len, int64_t o0) {
+    alignas(64) float win[32 + 64];
+    alignas(64) float spill[4][32];
+    const int64_t span = (K - 1) * dil + 32;
+    const float* w0 = wbuf + (size_t)o0 * C;
+    const float* w1 = w0 + C;
+    const float* w2 = w1 + C;
+    const float* w3 = w2 + C;
+    for (int64_t tt0 = lt0; tt0 < lt0 + lt_len; tt0 += 32) {
+        int64_t tn = std::min<int64_t>(32, lt0 + lt_len - tt0);
+        __m512 a00 = _mm512_set1_ps(bias ? bias[o0] : 0.0f), a01 = a00;
+        __m512 a10 = _mm512_set1_ps(bias ? bias[o0 + 1] : 0.0f), a11 = a10;
+        __m512 a20 = _mm512_set1_ps(bias ? bias[o0 + 2] : 0.0f), a21 = a20;
+        __m512 a30 = _mm512_set1_ps(bias ? bias[o0 + 3] : 0.0f), a31 = a30;
+        const int64_t src0 = tt0 - pad_l;
+        const bool interior = tn == 32 && src0 >= 0 && src0 + span <= L;
+        const int64_t wn = tn + (K - 1) * dil;
+        for (int64_t i = 0; i < Ci; i++) {
+            const float* xi = Xn + (size_t)i * L;
+            const float* base;
+            if (interior) {
+                base = xi + src0;
+            } else {
+                for (int64_t w = 0; w < wn; w++) {
+                    int64_t s = src0 + w;
+                    win[w] = (s >= 0 && s < L) ? xi[s] : 0.0f;
+                }
+                base = win;
+            }
+            const float* wp0 = w0 + (size_t)i * K;
+            const float* wp1 = w1 + (size_t)i * K;
+            const float* wp2 = w2 + (size_t)i * K;
+            const float* wp3 = w3 + (size_t)i * K;
+            for (int64_t kk = 0; kk < K; kk++) {
+                const float* xvp = base + kk * dil;
+                __m512 x0 = _mm512_loadu_ps(xvp);
+                __m512 x1 = _mm512_loadu_ps(xvp + 16);
+                __m512 wv;
+                wv = _mm512_set1_ps(wp0[kk]);
+                a00 = _mm512_fmadd_ps(wv, x0, a00);
+                a01 = _mm512_fmadd_ps(wv, x1, a01);
+                wv = _mm512_set1_ps(wp1[kk]);
+                a10 = _mm512_fmadd_ps(wv, x0, a10);
+                a11 = _mm512_fmadd_ps(wv, x1, a11);
+                wv = _mm512_set1_ps(wp2[kk]);
+                a20 = _mm512_fmadd_ps(wv, x0, a20);
+                a21 = _mm512_fmadd_ps(wv, x1, a21);
+                wv = _mm512_set1_ps(wp3[kk]);
+                a30 = _mm512_fmadd_ps(wv, x0, a30);
+                a31 = _mm512_fmadd_ps(wv, x1, a31);
+            }
+        }
+        float* y0 = Yn + (size_t)o0 * Lout + tt0;
+        if (tn == 32) {
+            _mm512_storeu_ps(y0, a00);
+            _mm512_storeu_ps(y0 + 16, a01);
+            _mm512_storeu_ps(y0 + Lout, a10);
+            _mm512_storeu_ps(y0 + Lout + 16, a11);
+            _mm512_storeu_ps(y0 + 2 * Lout, a20);
+            _mm512_storeu_ps(y0 + 2 * Lout + 16, a21);
+            _mm512_storeu_ps(y0 + 3 * Lout, a30);
+            _mm512_storeu_ps(y0 + 3 * Lout + 16, a31);
+        } else {
+            _mm512_store_ps(spill[0], a00);
+            _mm512_store_ps(spill[0] + 16, a01);
+            _mm512_store_ps(spill[1], a10);
+            _mm512_store_ps(spill[1] + 16, a11);
+            _mm512_store_ps(spill[2], a20);
+            _mm512_store_ps(spill[2] + 16, a21);
+            _mm512_store_ps(spill[3], a30);
+            _mm512_store_ps(spill[3] + 16, a31);
+            for (int64_t o = 0; o < 4; o++) {
+                float* y = Yn + (size_t)(o0 + o) * Lout + tt0;
+                for (int64_t tt = 0; tt < tn; tt++) y[tt] = spill[o][tt];
+            }
+        }
+    }
+}
+
 // AVX-512F tile: 4 output channels x 32 positions on zmm pairs.
 // The chunk is 32 wide, not 16, on purpose: a 16-wide port
 // measured no faster than the AVX2 tile (41.9 vs 40.7 GMAC/s per
@@ -312,6 +494,11 @@ __attribute__((target("avx512f"))) void conv_tile_avx512(
     const float* Xn, int64_t L, const float* wbuf, int64_t C, int64_t Ci, int64_t K, int64_t pad_l,
     int64_t dil, const float* bias, float* Yn, int64_t Lout, int64_t lt0, int64_t lt_len,
     int64_t o0, int64_t ob) {
+    if (ob == 4) {
+        conv_tile_avx512_ob4(Xn, L, wbuf, C, Ci, K, pad_l, dil, bias, Yn, Lout, lt0,
+                             lt_len, o0);
+        return;
+    }
     alignas(64) float win[32 + 64];
     alignas(64) float spill[4][32];
     const int64_t span = (K - 1) * dil + 32;
