@@ -2269,12 +2269,15 @@ struct Impl {
     bool bc_valid = false;      // a full bind's product is cached
     std::vector<int64_t> bc_prev_sv;
     std::vector<std::vector<int64_t>> bc_prev_in_shapes;
+    std::vector<std::vector<int64_t>> bc_prev_in_strides;
+    std::vector<int> bc_prev_in_dtypes;
     std::vector<char> bc_prev_in_present;
     std::vector<uint64_t> bc_dep;        // per value: symbols its bind product depends on
     std::vector<char> bc_meta_hard;      // per view: a meta is a step output or an input
     std::vector<char> bc_view_mat;       // per view: last full bind materialized it
     std::vector<char> bc_is_deferred;    // per view: deferred at the last full bind
     std::vector<char> bc_in_body;        // in_body flags from the last full bind
+    std::vector<std::vector<char>> bc_in_symdim;  // per input: dims that are symbol origins
     std::vector<int64_t> bc_plan_size;   // per value: arena size the live plan reserved
     size_t bc_arena_total = 0, bc_out_total = 0;
     std::vector<char> bc_dirty;          // scratch: per-run dirtiness
@@ -6846,6 +6849,16 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
                 }
                 if (!any) break;
             }
+            im.bc_in_symdim.assign(im.in_vals.size(), {});
+            for (size_t i = 0; i < im.in_vals.size(); i++)
+                im.bc_in_symdim[i].assign(im.vals[im.in_vals[i]].rshape.size(), 0);
+            for (int s = 0; s < im.nsyms; s++) {
+                auto [vid, dim] = im.sym_origin[s];
+                if (vid < 0 || dim < 0) continue;
+                for (size_t i = 0; i < im.in_vals.size(); i++)
+                    if (im.in_vals[i] == vid && dim < (int)im.bc_in_symdim[i].size())
+                        im.bc_in_symdim[i][dim] = 1;
+            }
             for (int i = 0; i < nv0; i++) {
                 const Value& v = im.vals[i];
                 if (v.kind != Value::RT || v.view_kind == 0) continue;
@@ -6978,15 +6991,26 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
     }
     // Bind-cache fast path decision: the cached bind product is
     // reusable when the plan is eligible, a full bind is cached,
-    // the input shapes/presence are unchanged, and no KV past was
-    // copied in above. Dirtiness (below) then limits recomputation
-    // to values whose dependency closure touches a changed symbol.
+    // no KV past was copied in above, and every input matches the
+    // cached bind except in dims that are symbol origins (the
+    // decode step's growing sequence dims): a changed origin dim
+    // moves its symbol, and the dirtiness computation below then
+    // recomputes exactly the values depending on that symbol.
     bool shapes_same = false;
     if (im.bc_valid) {
         shapes_same = im.bc_prev_in_shapes.size() == inputs.size();
-        for (size_t i = 0; shapes_same && i < inputs.size(); i++)
-            shapes_same = im.bc_prev_in_present[i] == (inputs[i].data != nullptr) &&
-                          im.bc_prev_in_shapes[i] == inputs[i].shape;
+        for (size_t i = 0; shapes_same && i < inputs.size(); i++) {
+            if (im.bc_prev_in_present[i] != (inputs[i].data != nullptr)) { shapes_same = false; break; }
+            if (im.bc_prev_in_dtypes[i] != inputs[i].dtype ||
+                im.bc_prev_in_strides[i] != inputs[i].strides) { shapes_same = false; break; }
+            const auto& now = inputs[i].shape;
+            const auto& prev = im.bc_prev_in_shapes[i];
+            if (now.size() != prev.size()) { shapes_same = false; break; }
+            for (size_t d = 0; d < now.size(); d++) {
+                if (now[d] == prev[d]) continue;
+                if (d >= im.bc_in_symdim[i].size() || !im.bc_in_symdim[i][d]) { shapes_same = false; break; }
+            }
+        }
     }
     for (int s = 0; s < im.nsyms; s++) {
         auto [vid, dim] = im.sym_origin[s];
@@ -7381,9 +7405,13 @@ std::vector<Tensor> Plan::run_vec(const std::vector<Tensor>& inputs) {
     if (!fast && im.bc_eligible) {
         im.bc_prev_sv = sv;
         im.bc_prev_in_shapes.assign(inputs.size(), {});
+        im.bc_prev_in_strides.assign(inputs.size(), {});
+        im.bc_prev_in_dtypes.assign(inputs.size(), 0);
         im.bc_prev_in_present.assign(inputs.size(), 0);
         for (size_t i = 0; i < inputs.size(); i++) {
             im.bc_prev_in_shapes[i] = inputs[i].shape;
+            im.bc_prev_in_strides[i] = inputs[i].strides;
+            im.bc_prev_in_dtypes[i] = inputs[i].dtype;
             im.bc_prev_in_present[i] = inputs[i].data != nullptr;
         }
         im.bc_in_body = in_body;
