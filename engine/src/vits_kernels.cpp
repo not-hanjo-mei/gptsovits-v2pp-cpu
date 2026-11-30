@@ -489,9 +489,15 @@ void conv_transpose1d_fast_impl(const float* X, int64_t N, int64_t Ci, int64_t L
         return;
     }
     const int64_t W = O * K;
-    // Dequantize the whole weight once: wfull[i*W + o*K + kk].
+    // Dequantize the whole weight once: wfull[i*W + o*K + kk]. Rows are
+    // independent; pool_run keeps small weights on the calling thread.
     std::vector<float> wfull((size_t)Ci * W);
-    for (int64_t i = 0; i < Ci; i++) dequant_row(pk, sc, ze, mode, i, W, wfull.data() + (size_t)i * W);
+    pool_run(Ci * W, [&](int widx, int nt) {
+        chunk(widx, nt, Ci, [&](int64_t i0, int64_t i1) {
+            for (int64_t i = i0; i < i1; i++)
+                dequant_row(pk, sc, ze, mode, i, W, wfull.data() + (size_t)i * W);
+        });
+    });
     for (int64_t p = 0; p < stride; p++) {
         if (p >= Tout) break;
         // Taps for this phase, kk DESCENDING so the conv's implied input
@@ -516,22 +522,31 @@ void conv_transpose1d_fast_impl(const float* X, int64_t N, int64_t Ci, int64_t L
         int64_t shift0 = (p + pad_l - kks[0]) / stride;  // exact: rem == 0
         int64_t Lm = (Tout - 1 - p) / stride + 1;
         // Phase weight rows: prow[o * (Ci*Kp) + i*Kp + j] = W[i][o][kks[j]].
+        // Pure gather: each output row is written by exactly one chunk.
         std::vector<float> prow((size_t)O * Ci * Kp);
-        for (int64_t o = 0; o < O; o++)
-            for (int64_t i = 0; i < Ci; i++) {
-                const float* wrow = wfull.data() + (size_t)i * W + (size_t)o * K;
-                float* dst = prow.data() + ((size_t)o * Ci + i) * Kp;
-                for (int64_t j = 0; j < Kp; j++) dst[j] = wrow[kks[j]];
-            }
+        pool_run(O * Ci * Kp, [&](int widx, int nt) {
+            chunk(widx, nt, O, [&](int64_t o0, int64_t o1) {
+                for (int64_t o = o0; o < o1; o++)
+                    for (int64_t i = 0; i < Ci; i++) {
+                        const float* wrow = wfull.data() + (size_t)i * W + (size_t)o * K;
+                        float* dst = prow.data() + ((size_t)o * Ci + i) * Kp;
+                        for (int64_t j = 0; j < Kp; j++) dst[j] = wrow[kks[j]];
+                    }
+            });
+        });
         std::vector<float> tmp((size_t)N * O * Lm);
         conv1d_fast_impl(X, N, Ci, L, nullptr, nullptr, nullptr, 1, O, Kp, 1, -shift0, 1, Lm, bias,
                          tmp.data(), prow.data(), Ci * Kp);
-        for (int64_t n = 0; n < N; n++)
-            for (int64_t o = 0; o < O; o++) {
-                const float* src = tmp.data() + ((size_t)n * O + o) * Lm;
-                float* dst = Y + ((size_t)n * O + o) * Tout + p;
-                for (int64_t m = 0; m < Lm; m++) dst[(size_t)m * stride] = src[m];
-            }
+        // Strided scatter into Y; (n, o) rows are disjoint.
+        pool_run(N * O * Lm, [&](int widx, int nt) {
+            chunk(widx, nt, N * O, [&](int64_t r0, int64_t r1) {
+                for (int64_t r = r0; r < r1; r++) {
+                    const float* src = tmp.data() + (size_t)r * Lm;
+                    float* dst = Y + (size_t)r * Tout + p;
+                    for (int64_t m = 0; m < Lm; m++) dst[(size_t)m * stride] = src[m];
+                }
+            });
+        });
     }
 }
 
