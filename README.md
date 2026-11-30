@@ -18,11 +18,11 @@ graphs itself.
   masking alike.
 - **Two precision tiers.** Standard fp32 graphs (optional fp16 weight
   storage), and a weight-only 4-bit (W4) tier: ~91 MB of weights,
-  ~256 MB resident.
+  ~445 MB resident.
 - **Small and fast.** On a shared 4-vCPU AMD EPYC box the W4 tier
-  runs at RTF 0.56 with 256 MB RSS, against 0.49 at 5,395 MB for
-  [Genie-TTS](https://github.com/High-Logic/Genie-TTS) and 0.97–0.99
-  at 5,056 MB for upstream PyTorch (details below).
+  runs at RTF 0.94 with 445 MB RSS, against 0.59 at 5,435 MB for
+  [Genie-TTS](https://github.com/High-Logic/Genie-TTS) and 1.26
+  at 4,870 MB for upstream PyTorch (details below).
 - **References two ways.** Precomputed reference packs, or runtime
   extraction from a wav file plus its transcript in the same request.
 - **Streaming output** in chunks of decoded audio, bit-exact against
@@ -41,43 +41,39 @@ not supported; their characters are dropped.
 
 ## Performance
 
-One English sentence producing ~3.2 s of audio, seed 42, 4 threads,
-shared 4-vCPU AMD EPYC (run-to-run swing ±10–20%). RTF is wall time
-divided by audio duration; lower is better.
+All rows measured on the same box in one time window, blocks
+interleaved so load drift lands on every row: one English sentence
+("This is a test of the runtime reference path."), the same
+reference audio, seed 42 where the engine exposes one, 4 threads,
+median of 6 rounds. This engine's rows are `serve` calls with the
+de-esser on. RTF is wall time divided by audio duration; lower is
+better. Absolute RTF moves with the shared box's load (run-to-run
+swing ±10–20%); the ordering and ratios are the comparable part.
 
-| Configuration | RTF | Peak RSS |
-| --- | ---: | ---: |
-| Genie-TTS (ONNX Runtime, fp16) | 0.49 | 5,395 MB |
-| This engine, W4, all dispatch tiers | 0.56 | 256 MB |
-| This engine, W4, AVX2 only | 0.63 | 256 MB |
-| This engine, fp32 | 0.84 | 2,621 MB |
-| Upstream GPT-SoVITS (PyTorch 2.7 CPU) | 0.97–0.99 | 5,056 MB |
+| Configuration | Wall | Audio | RTF | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Genie-TTS (ONNX Runtime, fp16) | 1.49 s | 2.0–2.8 s | 0.59 | 5,435 MB |
+| This engine, RTN W4 | 1.79 s | 2.22 s | 0.81 | 438 MB |
+| This engine, GPTQ W4 (shipped) | 2.27 s | 2.41 s | 0.94 | 445 MB |
+| This engine, GPTQ W4, AVX2 only | 2.34 s | 2.41 s | 0.97 | 445 MB |
+| This engine, fp32 | 3.21 s | 2.51 s | 1.28 | 2,644 MB |
+| Upstream GPT-SoVITS (PyTorch CPU) | 3.19 s | 2.54 s | 1.26 | 4,870 MB |
+| This engine, W8-promoted packs | 3.54 s | 2.57 s | 1.38 | 489 MB |
 
-### Pack variants
-
-The W4 packs come in two quantizations, and the conversion chain
-can also promote tensors to W8. Measured on the same box in one
-time window, blocks interleaved so load drift lands on all three:
-`serve`, 4 threads, de-esser on, median of 6 rounds per cell, two
-English sentences. Absolute RTF moves with the shared box's load;
-the ratios are the comparable part.
-
-| Packs | GPT tf | VITS corr | Wall (canon / Peter) | RTF (canon / Peter) | Serve peak RSS |
-| --- | ---: | ---: | --- | --- | ---: |
-| RTN W4 | 299/361 | 0.959881 | 2.38 s / 2.71 s | 1.07 / 0.92 | 531 MB |
-| GPTQ W4 (shipped) | 320/361 | 0.963919 | 2.76 s / 3.13 s | 1.15 / 1.22 | 582 MB |
-| W8-promoted | 352/361 | 0.968016 | 4.56 s / 5.01 s | 1.78 / 1.72 | 634 MB |
-
-Per-step cost is identical across the three (same format, same
-kernels; verified on fixed teacher-forced steps). The differences
-come from the lengths each pack generates under sampling and, for
-W8, from wider weight traffic: the GPTQ W4 packs run about 1.6×
-faster than the W8 packs at a small quality cost.
+Notes: Genie exposes no seed, so its generated length varies per
+round and its RTF is the median of per-round ratios. AVX2-only is
+within noise of all-tiers in this window. Per-step cost is
+identical across this engine's pack variants (same format, same
+kernels; verified on fixed teacher-forced steps) — their wall and
+RTF differences come from the lengths each pack generates under
+sampling and, for W8, from wider weight traffic.
 
 Correctness is gated against the reference implementations: GPT
-teacher-forced token agreement is 361/361 at fp32 and 320/361 on
-the shipped W4 tier; VITS waveform correlation against the fp32
-reference is 1.000000 (fp32) and 0.963919 (W4). The Chinese and English G2P
+teacher-forced token agreement is 361/361 at fp32, 320/361 on the
+shipped GPTQ W4 packs, 299/361 on RTN W4 and 352/361 on the
+W8-promoted packs; VITS waveform correlation against the fp32
+reference is 1.000000 (fp32), 0.963919 (GPTQ W4), 0.959881
+(RTN W4) and 0.968016 (W8). The Chinese and English G2P
 ports match their upstream oracles exactly on their test corpora
 (98/98 and 36/36 texts, every stage). Design notes are in
 [DESIGN.md](DESIGN.md).
