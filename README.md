@@ -18,11 +18,11 @@ graphs itself.
   masking alike.
 - **Two precision tiers.** Standard fp32 graphs (optional fp16 weight
   storage), and a weight-only 4-bit (W4) tier: ~91 MB of weights,
-  ~519 MB resident.
+  ~536 MB resident.
 - **Small and fast.** On a shared 4-vCPU AMD EPYC box the W4 tier
-  runs at RTF 1.35 (mean) with 519 MB RSS, against 0.62 at
-  5,546 MB for [Genie-TTS](https://github.com/High-Logic/Genie-TTS)
-  and 1.34 at 5,032 MB for upstream PyTorch (details below).
+  runs at RTF 0.74 (mean) with 536 MB RSS, against 0.62 at
+  5,432 MB for [Genie-TTS](https://github.com/High-Logic/Genie-TTS)
+  and 1.43 at 5,033 MB for upstream PyTorch (details below).
 - **References two ways.** Precomputed reference packs, or runtime
   extraction from a wav file plus its transcript in the same request.
 - **Streaming output** in chunks of decoded audio, bit-exact against
@@ -50,29 +50,29 @@ mean / median / P90 over the rounds; RSS is the process peak over
 the whole run. This engine's rows are `serve` calls with the
 de-esser on. RTF is wall time divided by audio duration; lower is
 better. Absolute values move with the shared box's load (the
-serve rows swung ±40% in this window); the ordering and the
+serve rows spread ±15% in this window); the ordering and the
 within-engine ratios are the comparable part.
 
 | Configuration | Wall (s) | Audio | RTF | Peak RSS |
 | --- | --- | ---: | --- | ---: |
-| Genie-TTS (ONNX Runtime, fp16) | 1.56 / 1.46 / 2.00 | 2.53 s | 0.62 / 0.61 / 0.66 | 5,546 MB |
-| This engine, RTN W4 | 2.89 / 2.96 / 3.59 | 2.22 s | 1.30 / 1.34 / 1.62 | 466 MB |
-| This engine, GPTQ W4, AVX2 only | 3.19 / 3.22 / 4.19 | 2.41 s | 1.33 / 1.34 / 1.74 | 519 MB |
-| This engine, fp32 | 3.37 / 3.33 / 3.65 | 2.51 s | 1.34 / 1.33 / 1.46 | 2,645 MB |
-| Upstream GPT-SoVITS (PyTorch CPU) | 3.40 / 3.38 / 3.68 | 2.54 s | 1.34 / 1.33 / 1.45 | 5,032 MB |
-| This engine, GPTQ W4 (shipped) | 3.24 / 3.21 / 4.06 | 2.41 s | 1.35 / 1.33 / 1.69 | 519 MB |
-| This engine, W8-promoted packs | 4.66 / 4.69 / 5.50 | 2.57 s | 1.82 / 1.83 / 2.14 | 565 MB |
+| Genie-TTS (ONNX Runtime, fp16) | 1.56 / 1.60 / 1.69 | 2.50 s | 0.62 / 0.63 / 0.65 | 5,432 MB |
+| This engine, RTN W4 | 1.58 / 1.55 / 1.73 | 2.22 s | 0.72 / 0.70 / 0.78 | 478 MB |
+| This engine, GPTQ W4 (shipped) | 1.78 / 1.79 / 1.88 | 2.41 s | 0.74 / 0.74 / 0.78 | 536 MB |
+| This engine, GPTQ W4, AVX2 only | 1.96 / 1.98 / 2.05 | 2.41 s | 0.81 / 0.82 / 0.85 | 537 MB |
+| This engine, fp32 | 2.69 / 2.59 / 2.96 | 2.51 s | 1.07 / 1.03 / 1.18 | 2,661 MB |
+| This engine, W8-promoted packs | 3.15 / 3.09 / 3.40 | 2.57 s | 1.23 / 1.20 / 1.32 | 583 MB |
+| Upstream GPT-SoVITS (PyTorch CPU) | 3.64 / 3.53 / 3.97 | 2.54 s | 1.43 / 1.39 / 1.56 | 5,033 MB |
 
 Notes: Genie exposes no seed, so its generated length varies per
 round and its RTF figures are statistics of per-round ratios.
-The four middle rows are indistinguishable in this window (their
-spreads overlap almost completely); AVX2-only and all-tiers are
-a tie. Per-step cost is identical across this engine's pack
+Per-step cost is identical across this engine's pack
 variants (same format, same kernels; verified on fixed
 teacher-forced steps) — their wall and RTF differences come from
 the lengths each pack generates under sampling and, for W8, from
 wider weight traffic. Within this engine, GPTQ/RTN wall ratio is
-×1.12 and GPTQ/W8 is ×0.69.
+×1.13 and GPTQ/W8 is ×0.57. AVX2-only trails all-tiers (RTF 0.81
+vs 0.74); the two rows run the same binary and differ only in
+tier dispatch.
 
 Correctness is gated against the reference implementations: GPT
 teacher-forced token agreement is 361/361 at fp32, 320/361 on the
