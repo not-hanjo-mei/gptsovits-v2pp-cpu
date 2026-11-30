@@ -32,7 +32,7 @@ HuBERT ships as an fp32 graph with an fp16 external weights
 bin; convert it once:
 
 ```
-python3 tools/convert_fp16_external.py \
+python3 tools/convert.py prepare-fp32 convert \
     GENIE/chinese-hubert-base/chinese-hubert-base.onnx \
     GENIE/chinese-hubert-base/chinese-hubert-base_weights_fp16.bin \
     host/refextract/hubert/
@@ -51,12 +51,12 @@ f32 [1, 20480]; outputs `ge` [1, 1024, 1] and `ge_advanced`
 ## G2P data
 
 ```
-python3 tools/export_g2pm.py SITE host/refextract/g2p
-python3 tools/export_chn_g2p.py SITE GENIE host/refextract/g2p
+python3 tools/export_assets.py g2pm SITE host/refextract/g2p
+python3 tools/export_assets.py chn SITE GENIE host/refextract/g2p
 cp SITE/jieba_fast/dict.txt host/refextract/g2p/
 cp GENIE/G2P/ChineseG2P/opencpop-strict.txt host/refextract/g2p/
 
-python3 tools/export_eng_g2p.py GENIE host/refextract/eng
+python3 tools/export_assets.py eng GENIE host/refextract/eng
 cp -r GENIE/G2P/EnglishG2P/wordsegment host/refextract/eng/
 ```
 

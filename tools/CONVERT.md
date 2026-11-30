@@ -1,176 +1,143 @@
 # Converting weights
 
-Two halves:
+This document describes the conversion of an upstream GPT-SoVITS v2ProPlus checkpoint pair into a runtime root for this engine. Step 0 uses the Genie-TTS converter. Steps 0.5 to 3 use `tools/convert.py`. Each stage is one subcommand. You can rerun each stage on its own.
 
-- **Step 0** turns an upstream GPT-SoVITS **v2ProPlus** checkpoint
-  pair (`.ckpt` + `.pth`) into fp32 ONNX graphs. It is done with the
-  Genie-TTS converter and is *not* orchestrated by this repo; this
-  document describes the exact call and the layout it produces.
-- **Step 1** turns those fp32 assets into this engine's shipped W4
-  root. It is one command, `tools/quantize_w4.py`, fully scripted
-  here.
+Terms: a *graph* is an ONNX file. A *pack* is an `.npz` file with quantized weights. A *root* is the directory tree the engine loads.
 
-## Step 0: .ckpt/.pth -> ONNX (Genie-TTS, external)
+## Step 0: checkpoint pair to fp32 graphs
 
-Install Genie-TTS (the `genie_tts` Python package) and its data
-directory (HuBERT, RoBERTa, speaker-verification models and the G2P
-data; `GENIE_DATA_DIR` points at it). The converter is a single
-function:
+Install Genie-TTS and its data directory. Set `GENIE_DATA_DIR` to the data directory. The data directory holds the HuBERT, RoBERTa, and G2P data.
+
+Call the converter once:
 
 ```python
 from genie_tts.Converter.v2ProPlus.Converter import convert
 convert("voice.ckpt", "voice.pth", "graphs_out/")
 ```
 
-It loads the s1 checkpoint (`.ckpt`) and the s2/v2ProPlus weights
-(`.pth`) with torch and exports five fp32-named graphs. The weights
-travel as flat **fp16 external bins** next to the graphs:
+The converter writes five graphs. The weights travel as flat fp16 external bins next to the graphs:
 
 ```
 graphs_out/
-  t2s_encoder_fp32.onnx            + t2s_encoder_fp32.bin
+  t2s_encoder_fp32.onnx              + t2s_encoder_fp32.bin
   t2s_first_stage_decoder_fp32.onnx \
-  t2s_stage_decoder_fp32.onnx       + t2s_shared_fp16.bin
-  vits_fp32.onnx                   + vits_fp16.bin
-  prompt_encoder_fp32.onnx         + prompt_encoder_fp16.bin
+  t2s_stage_decoder_fp32.onnx         + t2s_shared_fp16.bin
+  vits_fp32.onnx                     + vits_fp16.bin
+  prompt_encoder_fp32.onnx           + prompt_encoder_fp16.bin
 ```
 
-### Step 0.5: ONNX -> the fp32 root layout
+## Step 0.5: fp32 graphs to the fp32 root layout
 
-The quantization chain consumes **self-contained fp32 graphs** (the
-fp16 bins materialized into the fp32 external-data layout the graphs
-declare). Per graph:
+The chain reads self-contained fp32 graphs. Convert each graph in `graphs_out/`:
 
-```
-python3 tools/convert_fp16_external.py graphs_out/t2s_encoder_fp32.onnx \
-        graphs_out/t2s_encoder_fp32.bin  fp32_full/
-# ... same for the other four graphs (vits uses vits_fp16.bin,
-# both decoders share t2s_shared_fp16.bin)
-```
+1. Run `python3 tools/convert.py prepare-fp32 convert graphs_out/t2s_encoder_fp32.onnx graphs_out/t2s_encoder_fp32.bin fp32_full/`.
+2. Repeat step 1 for the other four graphs. Use `vits_fp16.bin` for the vits graph. Use `t2s_shared_fp16.bin` for both decoder graphs.
+3. Run `python3 tools/convert.py prepare-fp32 expose-logits fp32_full/t2s_stage_decoder_fp32.onnx fp32_full/t2s_stage_decoder_logits.onnx`.
+4. Run `python3 tools/convert.py prepare-fp32 noiseless fp32_full/vits_fp32.onnx fp32_full/vits_fp32_noiseless.onnx`.
 
-Two derived variants of the fp32 graphs are also part of the layout
-(the fp32 gates need them; `quantize_w4.py` regenerates either one
-into the output root if the input root does not carry it):
+Steps 3 and 4 make the two derived graphs. The fp32 gates read both graphs.
 
-```
-python3 tools/expose_logits.py      fp32_full/t2s_stage_decoder_fp32.onnx \
-                                    fp32_full/t2s_stage_decoder_logits.onnx
-python3 tools/make_noiseless_vits.py fp32_full/vits_fp32.onnx \
-                                    fp32_full/vits_fp32_noiseless.onnx
-```
+Put `fp32_full/` under `work/` in the root. Add these directories:
 
-A complete fp32 root then looks like:
+- `graphs-fp32/`: the encoder, first decoder, and vits graphs, plus the logits variant under the stage decoder name.
+- `host/data/`: `symbols.txt`, `cmudict.tsv`, `namedict.tsv` from the Genie G2P data.
+- `host/refpacks/`: one `.rpk` file per voice tag, plus `index.json`.
+- `host/refextract/`: the runtime-extraction assets. See REFEXTRACT_ASSETS.md.
 
-```
-root/
-  work/fp32_full/    the five graphs above + the two variants
-  graphs-fp32/       encoder, first, vits as-is; the stage decoder
-                     file holds the *logits* variant's content
-                     (the v2pp --fp32-graphs load path reads this directory)
-  host/data/         symbols.txt, cmudict.tsv, namedict.tsv
-                     (dumped from the Genie env's G2P data)
-  host/refpacks/     <tag>.rpk + index.json, precomputed reference
-                     features per voice tag
-  host/refextract/   runtime-extraction assets (optional; see
-                     REFEXTRACT_ASSETS.md)
-```
+`work/fp32_full/` takes about 1.2 GB for a typical voice.
 
-`work/fp32_full/` is about 1.2 GB for a typical voice (vits 239 MB,
-each GPT decoder 293 MB, prompt encoder 85 MB, encoder 11 MB).
+## Step 1: fold
 
-## Step 1: fp32 root -> W4 root (this repo)
+1. Run `python3 tools/convert.py fold gpt fp32_full/t2s_encoder_fp32.onnx folded/t2s_encoder_fp32.onnx`.
+2. Repeat step 1 for the first decoder graph and the prompt encoder graph.
+3. Run `python3 tools/convert.py fold gpt fp32_full/t2s_stage_decoder_logits.onnx folded/t2s_stage_decoder_fp32.onnx`. The stage decoder template is the logits variant. The packed stage graph must expose `logits_penalized`.
+4. Run `python3 tools/convert.py fold vits fp32_full/vits_fp32.onnx folded/vits_wnfold.onnx`.
+
+Put the output under `work/folded/` in the root.
+
+## Step 2: quantize
+
+The shipped packs use GPTQ. The RTN stages make the fallback packs. The RTN stages also make the inputs for the GPTQ stages.
+
+### GPT pack, RTN
+
+Run:
 
 ```
-python3 tools/quantize_w4.py --fp32-root IN --out OUT
+python3 tools/convert.py quant-gpt-rtn --folded work/folded --packs wo-packs --baked work/wo_graphs
 ```
 
-Requirements: `numpy` + `onnx` for every stage, plus `onnxruntime`
-for the vits weight-norm fold. `--python` picks the interpreter;
-`--skip-fold` reuses `IN/work/folded/` instead of regenerating it.
+The stage writes the per-graph W4 packs and `wo-packs/manifest.json`. It also writes baked graphs under `work/wo_graphs/w4/`. Group width is 64. The scheme is asymmetric RTN. The RTN packs score 299/361 on the tf gate.
 
-The pipeline (each stage is a `tools/` script, run as a subprocess;
-the first failure stops the run and names the stage):
+The shipped root uses one shared decoder pack, `gpt_decoder_shared_w4.npz`. The GPTQ stage below writes that pack.
 
-| stage | script | does |
-|---|---|---|
-| fold | `fold_transpose.py`, `wn_fold.py` | fold constant transposes (GPT graphs) and weight-norm closures (vits) -> `work/folded/`; the stage decoder's template is the **logits variant**, saved under the plain name, so the packed stage graph exposes `logits_penalized` (the host's sampler reads it) |
-| quant_gpt | `quant_wo.py` | GPT W4 packs (group-64 asymmetric RTN) + `wo-packs/manifest.json` + baked graphs in `work/wo_graphs/w4/` |
-| quant_vits | `vits_w4_hybrid.py` | vits hybrid pack + `manifest_vits_w4hybrid.json` + baked E graph; precision map: the hybrid's base map (enc_p + codebook at W8, rest W4) with dec and flow raised to W8, so every packed tensor ships at W8 (2026-11-29 quality pass; see `quantize_w4.py`) |
-| pack_gpt | `make_packed_graphs.py` | rewrite the two decoder graphs to `v2pp::PackedMatMul` -> `host/packed_graphs/` + sidecars |
-| pack_vits | `make_packed_vits.py` | rewrite vits to PackedConv/PackedConvTranspose/PackedGather -> `host/packed_graphs/vits_wnfold.onnx` + sidecar (+ noiseless probe pair in `work/memopt/`) |
-| split_vits | `split_vits.py` | split the packed vits at the decoder boundary -> `vits_front.onnx` + `vits_dec.onnx` (streaming) |
+### GPT pack, GPTQ (shipped)
 
-`dequant_wo.py` is the shared pack-format library (used by
-`make_packed_graphs.py`); `vits_w4_pack.py` is both the all-W4 vits
-measurement packer and the function library `vits_w4_hybrid.py`
-imports.
+Do the steps in order. The Hessian capture script reads its inputs from the data root hardcoded in `convert.py` (the `capture-hessians` section). Set that path before you run step 1.
 
-Carried from the input root into the output root unchanged:
-`work/fp32_full/`, `graphs-fp32/`, `host/data/`, `host/refpacks/`,
-`host/refextract/`, and the gate fixtures (`work/inputs.npz`,
-`work/token_metrics.json`, `work/memopt/vits_feed.npz`,
-`work/memopt/vits_fz.npy`). The fixtures are check-tool test data
-tied to specific reference tags (neutral1/caring1), not conversion
-products; the runtime does not need them, the gates do.
+1. Run `python3 tools/convert.py capture-hessians gpt_first`.
+2. Run `python3 tools/convert.py capture-hessians gpt_stage`.
+3. Run `python3 tools/convert.py quant-gpt-gptq --data-root ROOT --old-pack wo-packs/gpt_decoder_shared_w4.npz --out shared_fp32h.npz`. Use the RTN shared pack as `--old-pack`.
+4. Bake `shared_fp32h.npz` into the folded graphs. Recapture the stage Hessian from the quantized model, with the same rollouts as step 2. Save it as `H_gpt_stage_q.npz`.
+5. Run `python3 tools/convert.py quant-gpt-gptq --data-root ROOT --old-pack wo-packs/gpt_decoder_shared_w4.npz --out wo-packs/gpt_decoder_shared_w4.npz --alpha 4 --h-stage H_gpt_stage_q.npz`.
 
-Manifest `pack_file` entries are bare file names; the engine
-resolves them against `<root>/wo-packs/`, so a converted root can
-be moved freely. (Roots converted by the original scripts recorded
-absolute build-machine paths and break when moved.)
+Step 5 is the shipped pack. It scores 320/361 on the tf gate. Its size is 45,284,276 bytes. The full GPT pack set is 47,451,020 bytes.
 
-### Not in the chain
+Warning: do not use `--act-order`. It drops the tf gate score to 168/361.
+Warning: do not recapture the first Hessian from the quantized model. Keep the fp32 first Hessian from step 1. The self-calibrated first Hessian drops the score to 313/361.
 
-`gptq_pack.py` (GPTQ-calibrated "W4-plus" GPT packs) was an
-experiment in the old tree and is deliberately not ported: the
-shipped and gated W4 pack is the RTN pack from `quant_wo.py`, and
-the packed graphs are built from it. The all-W4 vits pack
-(`vits_w4_pack.py` standalone) is likewise a measurement artifact;
-the shipped vits pack is the hybrid.
+### Vits pack, RTN
 
-### Higher-precision GPT packs (optional)
-
-`gpt_pack_promote.py` assembles a scratch root whose GPT side trades
-size for teacher-forced agreement with the fp32 tier (299/361 for the
-RTN W4 packs on the reference voice). Its default recipe --
-all decoder MatMuls at W8 in the shared pack, the W8 encoder pack's
-baked encoder graph, the audio embedding baked at fp32 -- measures
-352/361 at ~80 MB of GPT packs, and its module docstring records the
-full sensitivity ladder it was derived from. The reference root
-ships this recipe. The output root loads
-with the stock engine; nothing about the format changes.
-
-### GPTQ vits W4 (optional, same pack format)
-
-`vits_w4_hybrid.py --gptq dec_res --gptq-cal CAL` packs the dec
-resblocks' W4 tensors with GPTQ error compensation instead of RTN,
-using input Grams captured by `vits_cal_capture.py` from the gate
-feed. Two rounds (recapture on the round-1 baked graph, rebuild)
-take the hybrid pack's corr on the reference voice from 0.959881 to
-0.963919 at identical size (43.5 MB). Do not extend it to dec_io or
-flow; both measure worse (see `vits_gptq.py`).
-
-### Sizes
-
-For the reference voice used in validation: the promoted GPT packs
-total 80.3 MB (shared decoder pack 77.4 MB, encoder pack 2.9 MB;
-the RTN W4 packs are 47.4 MB), the vits hybrid pack
-is 62.8 MB, and the packed graphs are ~2 MB each. A full output
-root is several GB because it also carries the whole fp32 side
-(fp32_full, folded graphs, baked graphs, gate probes); the part
-the runtime loads in W4 mode is `wo-packs/` + `host/`.
-
-## Verifying a converted root
-
-With the check tools built (`cmake -S engine -B build`):
+Run:
 
 ```
-build/tf_check   --root OUT                    # tf_agree 352/361 (promoted packs; RTN W4: 299/361)
-build/tf_check   --root OUT --mode fp32        # tf_agree 361/361
-build/vits_check --root OUT                    # native_packed_vs_fp32 corr 0.968016
-build/vits_check --root OUT --fp32 \
-    --graph OUT/work/fp32_full/vits_fp32_noiseless.onnx   # corr 1.000000
+python3 tools/convert.py quant-vits --src work/folded/vits_wnfold.onnx --packs wo-packs --bake-out work/vits_w4_variants/vits_w4hybrid.onnx
 ```
 
-The first and third lines gate the W4 tier against the fp32
-reference; the second and fourth gate the fp32 tier itself, so a
-conversion run proves both tiers on the new root.
+The base map packs `enc_p` and the codebook at W8. It packs all other tensors at W4. The pack scores 0.959881 on the vits gate. The stage writes `wo-packs/sovits_vits_w4hybrid.npz` and `wo-packs/manifest_vits_w4hybrid.json`.
+
+### Vits pack, GPTQ (shipped)
+
+Do the steps in order. Steps 2 to 5 are two rounds. Round 2 recaptures the calibration on the round 1 baked graph.
+
+1. Run `python3 tools/convert.py capture-vits-cal --src work/folded/vits_wnfold.onnx --manifest wo-packs/manifest_vits_w4hybrid.json --feed work/memopt/vits_feed.npz --out cal1.npz`.
+2. Run `python3 tools/convert.py quant-vits --src work/folded/vits_wnfold.onnx --packs wo-packs --gptq dec_res --gptq-cal cal1.npz --bake-out work/vits_w4_variants/vits_w4hybrid.onnx`.
+3. Run `python3 tools/convert.py capture-vits-cal --src work/vits_w4_variants/vits_w4hybrid.onnx --manifest wo-packs/manifest_vits_w4hybrid.json --feed work/memopt/vits_feed.npz --out cal2.npz`.
+4. Repeat step 2 with `--gptq-cal cal2.npz`.
+
+The round 2 pack is the shipped pack. It scores 0.963919 on the vits gate. Its size is 43,523,616 bytes. The size is equal to the RTN pack size.
+
+Warning: do not apply GPTQ to `dec_io`. Its calibration Grams are rank-deficient. The gate score collapses.
+Warning: do not apply GPTQ to `flow`. Its RTN error cancels part of the front-end error. Every measured change to `flow` lowers the gate score.
+
+## Step 3: pack the graphs
+
+1. Run `python3 tools/convert.py pack-gpt --folded work/folded --packs wo-packs --out host/packed_graphs`.
+2. Run `python3 tools/convert.py pack-vits --src work/folded/vits_wnfold.onnx --packs wo-packs --out host/packed_graphs`.
+
+Step 2 also splits the packed vits graph. It writes `vits_front.onnx` and `vits_dec.onnx` next to `vits_wnfold.onnx`. Pass `--no-split` to skip the split. Run `python3 tools/convert.py split-vits IN FRONT DEC` to split on its own.
+
+## The one-command chain
+
+`python3 tools/convert.py all --fp32-root IN --out OUT` runs steps 0.5 to 3 in order. It carries the fp32 side of the input root into the output root. It makes the derived graphs when the input root lacks them.
+
+The `all` chain does not run the GPTQ stages. Its GPT packs are the RTN packs at 299/361. Its vits map raises `dec` and `flow` to W8. That vits pack scores 0.968016 and takes 62.8 MB. The shipped root does not use this output. To make the shipped root, run the GPTQ steps in step 2 after the `all` chain, or run the stages in order.
+
+Manifest `pack_file` entries are bare file names. The engine resolves them against `<root>/wo-packs/`. You can move a converted root to any path.
+
+## Sizes
+
+The shipped GPT pack set is 47,451,020 bytes. The shipped vits pack is 43,523,616 bytes. Each packed graph is about 2 MB. A full root takes several GB. The root also carries the fp32 graphs, the folded graphs, and the baked graphs. The runtime loads only `wo-packs/` and `host/` in W4 mode.
+
+## Verify a converted root
+
+Build the check tools first: `cmake -S engine -B build`. Run the four gates:
+
+```
+build/tf_check   --root OUT
+build/tf_check   --root OUT --mode fp32
+build/vits_check --root OUT
+build/vits_check --root OUT --fp32 --graph OUT/work/fp32_full/vits_fp32_noiseless.onnx
+```
+
+Expected results for the shipped packs: tf 320/361, tf fp32 361/361, vits 0.963919, vits fp32 1.000000.
