@@ -630,11 +630,16 @@ void k_attn(const RT& Q, const RT& K, const RT& V, RT& Y, Scratch& sc, float sco
         Q.strides[3] != 1 || K.strides[2] != 1 || V.strides[3] != 1 || !Y.contig() ||
         Y.shape != Q.shape)
         fail("attn: layout");
-    float* scores = (float*)sc.alloc((size_t)L * sizeof(float));
+    // Heads are independent: each (b, h) writes a disjoint slice of
+    // Y and keeps its scores in a private buffer, so the (b, h) loop
+    // parallelizes over the kernel pool with per-element math
+    // unchanged (bit-identical output). One scores buffer per pool
+    // slot; the serial path uses slot 0.
+    const int nslots = std::max(1, packed::kernel_pool().n);
+    float* scores_all = (float*)sc.alloc((size_t)L * sizeof(float) * (size_t)nslots);
     const bool classic = K.strides[3] == 32;
     const bool use_avx2 = cpu::features().avx2 && cpu::features().fma;
-    for (int64_t b = 0; b < B; b++)
-        for (int64_t h = 0; h < H; h++) {
+    auto one_head = [&](int64_t b, int64_t h, float* scores) {
             const float* kb = (const float*)K.p + b * K.strides[0] + h * K.strides[1];
             const float* vb = (const float*)V.p + b * V.strides[0] + h * V.strides[1];
             for (int64_t m = 0; m < M; m++) {
@@ -678,7 +683,19 @@ void k_attn(const RT& Q, const RT& K, const RT& V, RT& Y, Scratch& sc, float sco
                     }
                 }
             }
-        }
+    };
+    const int64_t units = B * H;
+    if (units >= 8 && L >= 64 && nslots > 1) {
+        packed::kernel_pool().run([&](int idx, int nt) {
+            float* scores = scores_all + (size_t)idx * L;
+            packed::chunk(idx, nt, units, [&](int64_t u0, int64_t u1) {
+                for (int64_t u = u0; u < u1; u++) one_head(u / H, u % H, scores);
+            });
+        });
+    } else {
+        for (int64_t b = 0; b < B; b++)
+            for (int64_t h = 0; h < H; h++) one_head(b, h, scores_all);
+    }
 }
 
 void k_softmax(const RT& X0, RT& Y, int64_t axis, Scratch& sc) {
