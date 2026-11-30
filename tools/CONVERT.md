@@ -139,6 +139,16 @@ full sensitivity ladder it was derived from. The reference root
 ships this recipe. The output root loads
 with the stock engine; nothing about the format changes.
 
+### GPTQ vits W4 (optional, same pack format)
+
+`vits_w4_hybrid.py --gptq dec_res --gptq-cal CAL` packs the dec
+resblocks' W4 tensors with GPTQ error compensation instead of RTN,
+using input Grams captured by `vits_cal_capture.py` from the gate
+feed. Two rounds (recapture on the round-1 baked graph, rebuild)
+take the hybrid pack's corr on the reference voice from 0.959881 to
+0.963919 at identical size (43.5 MB). Do not extend it to dec_io or
+flow; both measure worse (see `vits_gptq.py`).
+
 ### Sizes
 
 For the reference voice used in validation: the promoted GPT packs

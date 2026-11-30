@@ -25,6 +25,21 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from vits_w4_pack import (pack_w4, pack_w8, pack_w4_cal, pack_w8_cal,  # noqa: E402
                           dequant_w4, dequant_w8, module_of, GROUP)
 
+
+def gptq_for(name, w2, H, damp):
+    """GPTQ-pack one tensor; H may be a stack of per-group Grams."""
+    from vits_gptq import gptq_pack_w4
+    if H.ndim == 3:
+        rows_per = w2.shape[0] // H.shape[0]
+        ps, ss, zs, rs = [], [], [], []
+        for gi in range(H.shape[0]):
+            sl = slice(gi * rows_per, (gi + 1) * rows_per)
+            p, s, z, r = gptq_pack_w4(w2[sl], H[gi], damp_frac=damp)
+            ps.append(p); ss.append(s); zs.append(z); rs.append(r)
+        return (np.concatenate(ps, 0), np.concatenate(ss, 0),
+                np.concatenate(zs, 0), np.concatenate(rs, 0))
+    return gptq_pack_w4(w2, H, damp_frac=damp)
+
 GROUPS = ('encp', 'codebook', 'flow', 'dec', 'dec_res', 'dec_ups', 'dec_io', 'other', 'all')
 
 
@@ -60,7 +75,21 @@ def main():
                     metavar='GROUPS',
                     help='MSE clip-searched scales (same stored format); bare flag = all '
                          'groups, or a comma list of groups to limit it to')
+    ap.add_argument('--gptq', default=None, metavar='GROUPS',
+                    help='comma list of groups whose W4 tensors are packed with GPTQ '
+                         'error compensation instead of RTN (needs --gptq-cal); '
+                         'measured good on dec_res, measured harmful on dec_io/flow')
+    ap.add_argument('--gptq-cal', default=None, metavar='FILE',
+                    help='calibration Grams from vits_cal_capture.py')
+    ap.add_argument('--gptq-damp', type=float, default=0.01,
+                    help='GPTQ Hessian damping fraction (default 0.01)')
     args = ap.parse_args()
+    gptq_groups = set(args.gptq.split(',')) if args.gptq else set()
+    gptq_cal = None
+    if gptq_groups:
+        if not args.gptq_cal:
+            ap.error('--gptq needs --gptq-cal')
+        gptq_cal = np.load(args.gptq_cal)
     if not args.no_bake and not args.bake_out:
         ap.error('--bake-out is required unless --no-bake')
     raises = {}
@@ -115,11 +144,19 @@ def main():
         elif mod == 'enc_p' or is_codebook:
             rec, scheme = do_w8(name, w, w2, 'w8-per-channel-symmetric', grp)
         elif w2.shape[1] % GROUP == 0:
-            packed, scale, zero = (pack_w4_cal if calibrated(grp) else pack_w4)(w2)
-            store[name] = packed
-            store[name + '@scale'] = scale
-            store[name + '@zero'] = zero
-            rec = dequant_w4(packed, scale, zero, w2.shape).reshape(w.shape)
+            if gptq_cal is not None and grp in gptq_groups and (name + '@H') in gptq_cal:
+                packed, scale, zero, rec2 = gptq_for(name, w2, gptq_cal[name + '@H'],
+                                                     args.gptq_damp)
+                store[name] = packed
+                store[name + '@scale'] = scale
+                store[name + '@zero'] = zero
+                rec = rec2.reshape(w.shape)
+            else:
+                packed, scale, zero = (pack_w4_cal if calibrated(grp) else pack_w4)(w2)
+                store[name] = packed
+                store[name + '@scale'] = scale
+                store[name + '@zero'] = zero
+                rec = dequant_w4(packed, scale, zero, w2.shape).reshape(w.shape)
             scheme = 'w4-group64-asymmetric' if w.ndim == 2 else 'w4-group64-asymmetric-flat'
         else:
             rec, scheme = do_w8(name, w, w2, 'w8-fallback (shape not W4-packable)', grp)
@@ -138,7 +175,10 @@ def main():
     info = {'pack_file': os.path.basename(pack_file), 'pack_bytes': os.path.getsize(pack_file),
             'max_restore_err': max(e['restore_max_err'] for e in manifest),
             'tensors_packed': len(weights), 'tensors_residual': len(residuals),
-            'variant': {'raises': raises, 'calibrate': args.calibrate}, 'manifest': manifest}
+            'variant': {'raises': raises, 'calibrate': args.calibrate,
+                        'gptq': sorted(gptq_groups) or None,
+                        'gptq_damp': args.gptq_damp if gptq_groups else None},
+            'manifest': manifest}
     json.dump({'sovits_vits': {'w4hybrid': info}},
               open(os.path.join(args.packs, 'manifest_vits_w4hybrid.json'), 'w'), indent=1)
     print('PACK', pack_file, info['pack_bytes'], 'max restore err', info['max_restore_err'])
