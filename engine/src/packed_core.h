@@ -24,6 +24,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
@@ -52,18 +53,24 @@ namespace packed {
 // with no futex round-trip; on a contended box that round-trip was
 // measured at 10-50 us against ~3-5 us of math for a small GEMV.
 // Scheduling only: chunk partitioning is unchanged, so results are
-// bit-identical for any spin budget. V2PP_POOL_SPIN sets the spin
-// iterations (default 5000); 0 restores the pure condvar pool.
-inline int pool_spin_iters() {
+// bit-identical for any spin budget. V2PP_POOL_SPIN, when set, fixes
+// the spin iterations exactly as before (0 restores the pure condvar
+// pool); when unset, the spin is adaptive (see Pool::spin_phase).
+inline int pool_spin_fixed() {
     static const int v = [] {
         const char* e = std::getenv("V2PP_POOL_SPIN");
         if (e && *e) {
             long x = std::atol(e);
             if (x >= 0) return (int)x;
         }
-        return 5000;
+        return -1;
     }();
     return v;
+}
+inline int64_t pool_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 inline void pool_spin_pause() {
 #if defined(__x86_64__) || defined(__i386__)
@@ -81,6 +88,53 @@ struct Pool {
     std::function<void(int, int)> job;
     std::atomic<int> njobs{0}, finished{0};
     std::atomic<bool> stop{false};
+    // Wall time (steady-clock ns) of the most recent dispatch, for
+    // the adaptive spin: while dispatches arrive at burst cadence
+    // the pool is "hot" and the next job is imminent.
+    std::atomic<int64_t> last_dispatch_ns{0};
+    bool hot() const {
+        int64_t last = last_dispatch_ns.load(std::memory_order_relaxed);
+        return last != 0 && pool_now_ns() - last < 5000000;  // 5 ms
+    }
+    // One spin phase: tick() runs after every pause and returns
+    // false to stop early (job arrived / stop requested / all done).
+    // Budget: the fixed V2PP_POOL_SPIN value when set; otherwise
+    // 5000 iterations when the pool is cold (the historical budget),
+    // extended to a 3 ms wall budget while hot. The cold path is
+    // what an idle pool (between requests, or a lone long kernel)
+    // sees, so a quiet process still parks promptly; the hot path
+    // covers the serial stretches inside a decode step (norms,
+    // elementwise chains, host feed), during which parked workers
+    // would otherwise tax every following dispatch with a futex
+    // round-trip larger than the dispatched math. Measured on the
+    // EPYC box at decode cadence: attention's parallel wall fell
+    // from 830-1060 ms per request (cold spins, contended window)
+    // to 170-210 ms, its busy-time floor.
+    template <typename Tick>
+    void spin_phase(Tick&& tick) {
+        if (int fixed = pool_spin_fixed(); fixed >= 0) {
+            for (int s = 0; s < fixed; s++) {
+                pool_spin_pause();
+                if (!tick()) return;
+            }
+            return;
+        }
+        if (!hot()) {
+            for (int s = 0; s < 5000; s++) {
+                pool_spin_pause();
+                if (!tick()) return;
+            }
+            return;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        for (long s = 0;; s++) {
+            pool_spin_pause();
+            if (!tick()) return;
+            if ((s & 4095) == 4095 &&
+                std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(3))
+                return;
+        }
+    }
     // Without this the static pool's implicit destructor destroys the
     // condition_variable while workers are parked in wait() and process
     // exit hangs forever (found via kbench: main sat in pthread_cond_destroy).
@@ -101,16 +155,15 @@ struct Pool {
     }
     void worker(int idx) {
         int seen = 0;
-        const int spin = pool_spin_iters();
         while (!stop.load(std::memory_order_acquire)) {
             int cur = njobs.load(std::memory_order_acquire);
             if (cur == seen) {
-                for (int s = 0; s < spin; s++) {
-                    pool_spin_pause();
-                    if (stop.load(std::memory_order_acquire)) return;
+                spin_phase([&] {
+                    if (stop.load(std::memory_order_acquire)) return false;
                     cur = njobs.load(std::memory_order_acquire);
-                    if (cur != seen) break;
-                }
+                    return cur == seen;
+                });
+                if (stop.load(std::memory_order_acquire)) return;
             }
             if (cur == seen) {
                 std::unique_lock<std::mutex> lk(m);
@@ -150,14 +203,12 @@ struct Pool {
             // the spin path only masked it by usually catching the
             // new generation before parking.
             njobs.fetch_add(1, std::memory_order_release);
+            last_dispatch_ns.store(pool_now_ns(), std::memory_order_relaxed);
         }
         cv.notify_all();
         fn(0, n);
-        const int spin = pool_spin_iters();
-        for (int s = 0; s < spin; s++) {
-            if (finished.load(std::memory_order_acquire) == n - 1) return;
-            pool_spin_pause();
-        }
+        spin_phase([&] { return finished.load(std::memory_order_acquire) != n - 1; });
+        if (finished.load(std::memory_order_acquire) == n - 1) return;
         std::unique_lock<std::mutex> lk(m);
         done_cv.wait(lk, [&] {
             return finished.load(std::memory_order_acquire) == n - 1;
