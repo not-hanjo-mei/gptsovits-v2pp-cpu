@@ -18,11 +18,11 @@ graphs itself.
   masking alike.
 - **Two precision tiers.** Standard fp32 graphs (optional fp16 weight
   storage), and a weight-only 4-bit (W4) tier: ~91 MB of weights,
-  ~445 MB resident.
+  ~519 MB resident.
 - **Small and fast.** On a shared 4-vCPU AMD EPYC box the W4 tier
-  runs at RTF 0.94 with 445 MB RSS, against 0.59 at 5,435 MB for
-  [Genie-TTS](https://github.com/High-Logic/Genie-TTS) and 1.26
-  at 4,870 MB for upstream PyTorch (details below).
+  runs at RTF 1.35 (mean) with 519 MB RSS, against 0.62 at
+  5,546 MB for [Genie-TTS](https://github.com/High-Logic/Genie-TTS)
+  and 1.34 at 5,032 MB for upstream PyTorch (details below).
 - **References two ways.** Precomputed reference packs, or runtime
   extraction from a wav file plus its transcript in the same request.
 - **Streaming output** in chunks of decoded audio, bit-exact against
@@ -42,31 +42,37 @@ not supported; their characters are dropped.
 ## Performance
 
 All rows measured on the same box in one time window, blocks
-interleaved so load drift lands on every row: one English sentence
-("This is a test of the runtime reference path."), the same
-reference audio, seed 42 where the engine exposes one, 4 threads,
-median of 6 rounds. This engine's rows are `serve` calls with the
+rotated across rows so load drift lands on every row: one English
+sentence ("This is a test of the runtime reference path."), the
+same reference audio, seed 42 where the engine exposes one, 4
+threads, 12 rounds per row. Wall and RTF are given as
+mean / median / P90 over the rounds; RSS is the process peak over
+the whole run. This engine's rows are `serve` calls with the
 de-esser on. RTF is wall time divided by audio duration; lower is
-better. Absolute RTF moves with the shared box's load (run-to-run
-swing ±10–20%); the ordering and ratios are the comparable part.
+better. Absolute values move with the shared box's load (the
+serve rows swung ±40% in this window); the ordering and the
+within-engine ratios are the comparable part.
 
-| Configuration | Wall | Audio | RTF | Peak RSS |
-| --- | ---: | ---: | ---: | ---: |
-| Genie-TTS (ONNX Runtime, fp16) | 1.49 s | 2.0–2.8 s | 0.59 | 5,435 MB |
-| This engine, RTN W4 | 1.79 s | 2.22 s | 0.81 | 438 MB |
-| This engine, GPTQ W4 (shipped) | 2.27 s | 2.41 s | 0.94 | 445 MB |
-| This engine, GPTQ W4, AVX2 only | 2.34 s | 2.41 s | 0.97 | 445 MB |
-| This engine, fp32 | 3.21 s | 2.51 s | 1.28 | 2,644 MB |
-| Upstream GPT-SoVITS (PyTorch CPU) | 3.19 s | 2.54 s | 1.26 | 4,870 MB |
-| This engine, W8-promoted packs | 3.54 s | 2.57 s | 1.38 | 489 MB |
+| Configuration | Wall (s) | Audio | RTF | Peak RSS |
+| --- | --- | ---: | --- | ---: |
+| Genie-TTS (ONNX Runtime, fp16) | 1.56 / 1.46 / 2.00 | 2.53 s | 0.62 / 0.61 / 0.66 | 5,546 MB |
+| This engine, RTN W4 | 2.89 / 2.96 / 3.59 | 2.22 s | 1.30 / 1.34 / 1.62 | 466 MB |
+| This engine, GPTQ W4, AVX2 only | 3.19 / 3.22 / 4.19 | 2.41 s | 1.33 / 1.34 / 1.74 | 519 MB |
+| This engine, fp32 | 3.37 / 3.33 / 3.65 | 2.51 s | 1.34 / 1.33 / 1.46 | 2,645 MB |
+| Upstream GPT-SoVITS (PyTorch CPU) | 3.40 / 3.38 / 3.68 | 2.54 s | 1.34 / 1.33 / 1.45 | 5,032 MB |
+| This engine, GPTQ W4 (shipped) | 3.24 / 3.21 / 4.06 | 2.41 s | 1.35 / 1.33 / 1.69 | 519 MB |
+| This engine, W8-promoted packs | 4.66 / 4.69 / 5.50 | 2.57 s | 1.82 / 1.83 / 2.14 | 565 MB |
 
 Notes: Genie exposes no seed, so its generated length varies per
-round and its RTF is the median of per-round ratios. AVX2-only is
-within noise of all-tiers in this window. Per-step cost is
-identical across this engine's pack variants (same format, same
-kernels; verified on fixed teacher-forced steps) — their wall and
-RTF differences come from the lengths each pack generates under
-sampling and, for W8, from wider weight traffic.
+round and its RTF figures are statistics of per-round ratios.
+The four middle rows are indistinguishable in this window (their
+spreads overlap almost completely); AVX2-only and all-tiers are
+a tie. Per-step cost is identical across this engine's pack
+variants (same format, same kernels; verified on fixed
+teacher-forced steps) — their wall and RTF differences come from
+the lengths each pack generates under sampling and, for W8, from
+wider weight traffic. Within this engine, GPTQ/RTN wall ratio is
+×1.12 and GPTQ/W8 is ×0.69.
 
 Correctness is gated against the reference implementations: GPT
 teacher-forced token agreement is 361/361 at fp32, 320/361 on the
