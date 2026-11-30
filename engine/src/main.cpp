@@ -1162,13 +1162,6 @@ static int cmd_say(const std::vector<std::string>& argv) {
     write_wav(out, res.samples.data(), res.samples.size(), 32000);
     printf("%s  %.2fs  tag=%s  elapsed=%lldms\n", out.c_str(), res.duration_s,
            res.tag_used.c_str(), res.elapsed_ms);
-    if (std::getenv("V2PP_TIMING")) {
-        std::fprintf(stderr,
-                     "[timing] steps=%d g2p=%.1f enc=%.1f first=%.1f decode=%.1f per_step=%.2f vits=%.1f deess=%.1f total=%.1f\n",
-                     res.steps, res.timing.g2p, res.timing.encoder, res.timing.first,
-                     res.timing.decode, res.timing.decode_per_step, res.timing.vits,
-                     res.timing.deess, res.timing.total);
-    }
     return 0;
 }
 
@@ -1313,13 +1306,6 @@ static void handle_http(Host& host, int fd, const HttpRequest& rq) {
     if (!res.ok) {
         send_api_error(fd, 502, res.error);
         return;
-    }
-    if (std::getenv("V2PP_TIMING")) {
-        std::fprintf(stderr,
-                     "[timing] steps=%d g2p=%.1f enc=%.1f first=%.1f decode=%.1f per_step=%.2f vits=%.1f deess=%.1f total=%.1f\n",
-                     res.steps, res.timing.g2p, res.timing.encoder, res.timing.first,
-                     res.timing.decode, res.timing.decode_per_step, res.timing.vits,
-                     res.timing.deess, res.timing.total);
     }
     // Notes are diagnostics, not failures: the in-process result
     // carries a real error field, and the voice was validated
