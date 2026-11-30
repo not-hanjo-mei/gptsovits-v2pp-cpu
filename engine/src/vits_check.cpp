@@ -264,7 +264,7 @@ int main(int argc, char** argv) {
         };
 
         if (!skip_baked) layer_report(packed_out, baked_out, "native_packed", "native_baked");
-        // ---- final audio vs fp32 reference (stage-1 denoise口径)
+        // ---- final audio vs fp32 reference (stage-1 denoise convention)
         Stats sp = compare(packed_out["audio"].data(), fz.data(), fz.size());
         if (skip_baked) {
             std::printf("{\"native_packed_vs_fp32\": {\"corr\": %.6f, \"relrms\": %.6f, \"maxerr\": %.6g}, "
