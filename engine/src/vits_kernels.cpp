@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <tuple>
 #include <vector>
@@ -479,6 +480,18 @@ void conv1d_fast_impl(const float* X, int64_t N, int64_t Ci, int64_t L,
 // which is a stride-1 conv over X with Kp = #{such kk} taps. Each phase
 // runs through conv1d_fast_impl with pre-dequantized phase rows, into a
 // scratch row, then scatters into Y at the phase offset.
+// Pool gate for the ConvTranspose prep loops below. pool_run's gate is
+// a MAC count tuned for GEMV arithmetic (2^19); the prep loops are pure
+// data movement where a few hundred K elements still cost several
+// serial milliseconds (the scatter is strided), so they pool on
+// element count instead. Below the threshold the work runs on the
+// calling thread, exactly like pool_run's serial path.
+template <typename F>
+inline void ct_prep_run(int64_t elems, F&& fn) {
+    if (elems < (int64_t)1 << 16) { fn(0, 1); return; }
+    kernel_pool().run(std::forward<F>(fn));
+}
+
 void conv_transpose1d_fast_impl(const float* X, int64_t N, int64_t Ci, int64_t L,
                                 const uint8_t* pk, const float* sc, const uint8_t* ze, int mode,
                                 int64_t O, int64_t K, int64_t stride, int64_t pad_l, int64_t dil,
@@ -490,12 +503,13 @@ void conv_transpose1d_fast_impl(const float* X, int64_t N, int64_t Ci, int64_t L
     }
     const int64_t W = O * K;
     // Dequantize the whole weight once: wfull[i*W + o*K + kk]. Rows are
-    // independent; pool_run keeps small weights on the calling thread.
-    std::vector<float> wfull((size_t)Ci * W);
-    pool_run(Ci * W, [&](int widx, int nt) {
+    // independent. The buffer is fully overwritten before any read, so
+    // it is allocated uninitialized.
+    std::unique_ptr<float[]> wfull(new float[(size_t)Ci * W]);
+    ct_prep_run(Ci * W, [&](int widx, int nt) {
         chunk(widx, nt, Ci, [&](int64_t i0, int64_t i1) {
             for (int64_t i = i0; i < i1; i++)
-                dequant_row(pk, sc, ze, mode, i, W, wfull.data() + (size_t)i * W);
+                dequant_row(pk, sc, ze, mode, i, W, wfull.get() + (size_t)i * W);
         });
     });
     for (int64_t p = 0; p < stride; p++) {
@@ -523,25 +537,27 @@ void conv_transpose1d_fast_impl(const float* X, int64_t N, int64_t Ci, int64_t L
         int64_t Lm = (Tout - 1 - p) / stride + 1;
         // Phase weight rows: prow[o * (Ci*Kp) + i*Kp + j] = W[i][o][kks[j]].
         // Pure gather: each output row is written by exactly one chunk.
-        std::vector<float> prow((size_t)O * Ci * Kp);
-        pool_run(O * Ci * Kp, [&](int widx, int nt) {
+        // prow and tmp are fully overwritten before any read, so both
+        // are allocated uninitialized.
+        std::unique_ptr<float[]> prow(new float[(size_t)O * Ci * Kp]);
+        ct_prep_run(O * Ci * Kp, [&](int widx, int nt) {
             chunk(widx, nt, O, [&](int64_t o0, int64_t o1) {
                 for (int64_t o = o0; o < o1; o++)
                     for (int64_t i = 0; i < Ci; i++) {
-                        const float* wrow = wfull.data() + (size_t)i * W + (size_t)o * K;
-                        float* dst = prow.data() + ((size_t)o * Ci + i) * Kp;
+                        const float* wrow = wfull.get() + (size_t)i * W + (size_t)o * K;
+                        float* dst = prow.get() + ((size_t)o * Ci + i) * Kp;
                         for (int64_t j = 0; j < Kp; j++) dst[j] = wrow[kks[j]];
                     }
             });
         });
-        std::vector<float> tmp((size_t)N * O * Lm);
+        std::unique_ptr<float[]> tmp(new float[(size_t)N * O * Lm]);
         conv1d_fast_impl(X, N, Ci, L, nullptr, nullptr, nullptr, 1, O, Kp, 1, -shift0, 1, Lm, bias,
-                         tmp.data(), prow.data(), Ci * Kp);
+                         tmp.get(), prow.get(), Ci * Kp);
         // Strided scatter into Y; (n, o) rows are disjoint.
-        pool_run(N * O * Lm, [&](int widx, int nt) {
+        ct_prep_run(N * O * Lm, [&](int widx, int nt) {
             chunk(widx, nt, N * O, [&](int64_t r0, int64_t r1) {
                 for (int64_t r = r0; r < r1; r++) {
-                    const float* src = tmp.data() + (size_t)r * Lm;
+                    const float* src = tmp.get() + (size_t)r * Lm;
                     float* dst = Y + (size_t)r * Tout + p;
                     for (int64_t m = 0; m < Lm; m++) dst[(size_t)m * stride] = src[m];
                 }
