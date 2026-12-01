@@ -1,0 +1,147 @@
+name: release
+
+# Manual release build. Run it from the Actions tab. The version
+# input names the packages; leave it empty to use the git tag or
+# short commit of the checkout. If the version matches an existing
+# tag, both packages are also attached to that tag's GitHub Release.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version string for the package names (empty: auto)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+          - name: windows-x86_64
+            os: windows-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up MSYS2 with MinGW-w64 GCC (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-make
+
+      - name: Resolve the version string
+        id: ver
+        shell: bash
+        run: |
+          v="${{ inputs.version }}"
+          if [ -z "$v" ]; then
+            v=$(git describe --tags --always 2>/dev/null || git rev-parse --short HEAD)
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Package version: $v"
+
+      - name: Configure and build (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cmake -S engine -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j 4 --target v2pp
+
+      - name: Configure and build (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          cmake -S engine -B build -DCMAKE_BUILD_TYPE=Release -G "MinGW Makefiles"
+          cmake --build build -j 4 --target v2pp
+
+      - name: Smoke test the binary (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: ./build/v2pp --help
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          name="gptsovits-v2pp-cpu-$VER-linux-x86_64"
+          mkdir -p "pkg/$name/bin" "pkg/$name/src" dist
+          cp build/v2pp "pkg/$name/bin/"
+          git archive HEAD | tar -x -C "pkg/$name/src"
+          {
+            echo "gptsovits-v2pp-cpu $VER (linux x86-64, AVX2 baseline)"
+            echo "Built from git HEAD $(git rev-parse HEAD) on $(date -u +%Y-%m-%dT%H:%M:%SZ)."
+            echo "bin/v2pp is the native engine build (no ONNX Runtime)."
+            echo "Rebuild: cmake -S src/engine -B build && cmake --build build -j 4"
+            echo "No model weights are included. See src/README.md for what a"
+            echo "runtime root directory must contain."
+          } > "pkg/$name/RELEASE.txt"
+          (cd "pkg/$name" && find . -type f ! -name SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS)
+          tar -czf "dist/$name.tar.gz" -C pkg "$name"
+          ls -la dist
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          name="gptsovits-v2pp-cpu-$VER-windows-x86_64"
+          mkdir -p "pkg/$name/bin" "pkg/$name/src" dist
+          cp build/v2pp.exe "pkg/$name/bin/"
+          # MinGW runtime DLLs, so bin/v2pp.exe runs without MSYS2.
+          for dll in libgcc_s_seh-1.dll libstdc++-6.dll libwinpthread-1.dll; do
+            cp "/ucrt64/bin/$dll" "pkg/$name/bin/" 2>/dev/null || true
+          done
+          git archive HEAD | tar -x -C "pkg/$name/src"
+          {
+            echo "gptsovits-v2pp-cpu $VER (windows x86-64, AVX2 baseline)"
+            echo "Built from git HEAD $(git rev-parse HEAD) on $(date -u +%Y-%m-%dT%H:%M:%SZ)."
+            echo "bin/v2pp.exe is the native engine build (no ONNX Runtime)."
+            echo "Rebuild with MinGW-w64 GCC: cmake -S src/engine -B build -G \"MinGW Makefiles\" && cmake --build build -j 4"
+            echo "No model weights are included. See src/README.md for what a"
+            echo "runtime root directory must contain."
+          } > "pkg/$name/RELEASE.txt"
+          (cd "pkg/$name" && find . -type f ! -name SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS)
+          (cd pkg && /ucrt64/bin/cmake -E tar cf "../dist/$name.zip" --format=zip "$name")
+          ls -la dist
+
+      - name: Upload the package as an artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gptsovits-v2pp-cpu-${{ steps.ver.outputs.version }}-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Attach the package to the GitHub Release of the matching tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          if ! git rev-parse -q --verify "refs/tags/$VER" > /dev/null; then
+            echo "$VER is not an existing tag. The package stays an artifact only."
+            exit 0
+          fi
+          if gh release view "$VER" > /dev/null 2>&1; then
+            gh release upload "$VER" dist/* --clobber
+          else
+            gh release create "$VER" --title "$VER" --generate-notes dist/*
+          fi
