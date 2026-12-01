@@ -18,6 +18,24 @@
 // and registered in the sidecar rt_index.json, so later processes
 // can use them as {"tag": "rt:<hash>"} like any offline pack.
 
+// Socket platform layer for serve: Winsock2 on Windows, POSIX
+// sockets elsewhere. The Winsock headers must precede windows.h,
+// so this block sits ahead of every other include.
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+using sock_t = SOCKET;
+static const sock_t kBadSocket = INVALID_SOCKET;
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+using sock_t = int;
+static const sock_t kBadSocket = -1;
+#endif
+
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -31,11 +49,6 @@
 #include <random>
 #include <set>
 #include <sstream>
-
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include "cpu.h"
 #include "deess.h"
@@ -1169,16 +1182,50 @@ static int cmd_say(const std::vector<std::string>& argv) {
 // v2pp serve
 // ---------------------------------------------------------------------------
 
-static bool send_all(int fd, const std::string& data) {
+// send/recv/close wrappers: Winsock takes int lengths, reports
+// errors through WSAGetLastError and closes with closesocket;
+// POSIX takes size_t, uses errno and close(). Both wrappers keep
+// the POSIX return convention the callers use (bytes moved, or a
+// value <= 0 on failure).
+static long sock_send(sock_t fd, const char* p, size_t n) {
+#if defined(_WIN32)
+    return ::send(fd, p, (int)n, 0);
+#else
+    return (long)::send(fd, p, n, 0);
+#endif
+}
+static long sock_recv(sock_t fd, char* p, size_t n) {
+#if defined(_WIN32)
+    return ::recv(fd, p, (int)n, 0);
+#else
+    return (long)::recv(fd, p, n, 0);
+#endif
+}
+static void sock_close(sock_t fd) {
+#if defined(_WIN32)
+    ::closesocket(fd);
+#else
+    ::close(fd);
+#endif
+}
+static std::string sock_error() {
+#if defined(_WIN32)
+    return "WSA error " + std::to_string(::WSAGetLastError());
+#else
+    return strerror(errno);
+#endif
+}
+
+static bool send_all(sock_t fd, const std::string& data) {
     size_t off = 0;
     while (off < data.size()) {
-        ssize_t k = send(fd, data.data() + off, data.size() - off, 0);
+        long k = sock_send(fd, data.data() + off, data.size() - off);
         if (k <= 0) return false;
         off += (size_t)k;
     }
     return true;
 }
-static void send_response(int fd, int status, const std::string& ctype, const std::string& body) {
+static void send_response(sock_t fd, int status, const std::string& ctype, const std::string& body) {
     const char* text = "OK";
     switch (status) {
         case 200: text = "OK"; break;
@@ -1195,7 +1242,7 @@ static void send_response(int fd, int status, const std::string& ctype, const st
        << "Connection: close\r\n\r\n" << body;
     send_all(fd, os.str());
 }
-static void send_api_error(int fd, int status, const std::string& msg) {
+static void send_api_error(sock_t fd, int status, const std::string& msg) {
     send_response(fd, status, "application/json",
                   "{\"error\":{\"message\":\"" + json_escape(msg) +
                       "\",\"type\":\"invalid_request_error\"}}\n");
@@ -1204,12 +1251,12 @@ static void send_api_error(int fd, int status, const std::string& msg) {
 struct HttpRequest {
     std::string method, path, body;
 };
-static bool read_http_request(int fd, HttpRequest& rq) {
+static bool read_http_request(sock_t fd, HttpRequest& rq) {
     std::string buf;
     char tmp[16384];
     size_t hdr_end = std::string::npos;
     while (hdr_end == std::string::npos) {
-        ssize_t k = recv(fd, tmp, sizeof tmp, 0);
+        long k = sock_recv(fd, tmp, sizeof tmp);
         if (k <= 0) return false;
         buf.append(tmp, (size_t)k);
         if (buf.size() > (1u << 20)) return false;
@@ -1239,7 +1286,7 @@ static bool read_http_request(int fd, HttpRequest& rq) {
     }
     if (content_length > (16u << 20)) return false;
     while (rest.size() < content_length) {
-        ssize_t k = recv(fd, tmp, sizeof tmp, 0);
+        long k = sock_recv(fd, tmp, sizeof tmp);
         if (k <= 0) return false;
         rest.append(tmp, (size_t)k);
     }
@@ -1248,7 +1295,7 @@ static bool read_http_request(int fd, HttpRequest& rq) {
     return true;
 }
 
-static void handle_http(Host& host, int fd, const HttpRequest& rq) {
+static void handle_http(Host& host, sock_t fd, const HttpRequest& rq) {
     if (rq.path == "/healthz") {
         send_response(fd, 200, "text/plain; charset=utf-8", "ok");
         return;
@@ -1345,10 +1392,15 @@ static int cmd_serve(const std::vector<std::string>& argv) {
         port_part = addr;
     }
     int port = std::stoi(port_part);
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) throw std::runtime_error(std::string("socket: ") + strerror(errno));
+#if defined(_WIN32)
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+        throw std::runtime_error("WSAStartup failed");
+#endif
+    sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == kBadSocket) throw std::runtime_error(std::string("socket: ") + sock_error());
     int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof one);
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
@@ -1358,17 +1410,20 @@ static int cmd_serve(const std::vector<std::string>& argv) {
         throw std::runtime_error("bad listen address: " + addr);
     }
     if (bind(fd, (sockaddr*)&sa, sizeof sa) != 0)
-        throw std::runtime_error(std::string("bind ") + addr + ": " + strerror(errno));
+        throw std::runtime_error(std::string("bind ") + addr + ": " + sock_error());
     if (listen(fd, 16) != 0)
-        throw std::runtime_error(std::string("listen: ") + strerror(errno));
+        throw std::runtime_error(std::string("listen: ") + sock_error());
+#if !defined(_WIN32)
+    // Windows has no SIGPIPE: a dead peer fails the send instead.
     signal(SIGPIPE, SIG_IGN);
+#endif
     std::cerr << "v2pp serve: root=" << root << " listening on " << addr << "\n";
     while (true) {
-        int c = accept(fd, nullptr, nullptr);
-        if (c < 0) continue;
+        sock_t c = accept(fd, nullptr, nullptr);
+        if (c == kBadSocket) continue;
         HttpRequest rq;
         if (read_http_request(c, rq)) handle_http(host, c, rq);
-        close(c);
+        sock_close(c);
     }
     return 0;
 }
